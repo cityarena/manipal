@@ -16715,6 +16715,9 @@ function laneChoices(r, players, games) {
   const whose = id => (state.Reservations.find(x => x.id === id) || {}).customer || 'the next';
   return ArenaReservations.lanes(base, now).lanes.map(lane => {
     const over = !!lane.game && lane.game.overMs >= 60000, options = [];
+    // A game still on the lane is never free now (owner, 29 November: Lane 2 read Free now at 2:21 PM with its group still bowling, its
+    // game due to end then): a time offered is a whole minute, so one that would read Now is Right after the current game instead.
+    const ending = from => !!lane.game && minute(from) <= now + 60000;
     const gaps = lane.gaps.filter(g => g.toMs - Math.max(g.fromMs, now) >= 15 * 60000);
     const blockAt = ms => lane.blocks.find(b => Math.abs(b.startMs - ms) < 60000);
     const blockBefore = ms => lane.blocks.filter(b => b.endMs <= ms + 60000).sort((a, b) => b.endMs - a.endMs)[0];
@@ -16727,7 +16730,7 @@ function laneChoices(r, players, games) {
     };
     // The first free time: a gap before a booking, or after the last one; a game past its time is never free now.
     const first = gaps[0] || null;
-    const fitted = first ? add(Math.max(first.fromMs, now), first.toMs, over && first.fromMs <= now + 60000) : add(Math.max(lane.freeMs, now), 0, over && lane.freeMs <= now + 60000);
+    const fitted = first ? add(Math.max(first.fromMs, now), first.toMs, ending(Math.max(first.fromMs, now))) : add(Math.max(lane.freeMs, now), 0, ending(Math.max(lane.freeMs, now)));
     if (!fitted) {
       const later = gaps.slice(1).find(g => g.toMs - Math.max(g.fromMs, now) >= needs);
       if (later) add(Math.max(later.fromMs, now), later.toMs, false); else add(Math.max(lane.freeMs, now), 0, false);
@@ -16753,7 +16756,7 @@ function laneTimeList(list, players, when, choose) {
     h('div', 'when-col-head', icon('Bowling'), h('span', { text: 'Any lane' }), h('span', { class: 'when-best', text: 'The best lane when they come' })),
     list.map(o => h('button', { type: 'button', class: 'when-opt', 'aria-pressed': String(when === o.key), data: { when: o.key }, onclick: () => choose(o.key) },
       h('span', 'when-dot'), h('b', { text: o.soon ? 'Right after the current game' : o.ms <= nowMs() + 60000 ? 'Now' : clock(o.ms) }),
-      o.soon ? tag('over', 'clock', 'That game is running ' + o.overMin + ' min late') : null,
+      o.soon && o.overMin ? tag('over', 'clock', 'That game is running ' + o.overMin + ' min late') : null,
       o.late ? tag('short', 'alert', lateWords(o.late, true)) : o.soon ? null : tag('ok', 'checkCircle', all(players))))));
 }
 function reservationSheet(r, kind) {
@@ -16931,13 +16934,16 @@ function laneHeader(plan) {
     // A game running past its estimate keeps the lane in use: Free soon, never Free now, and no gap from now (owner, 11 and 13
     // November).
     const overTime = playing && lane.game.overMs >= 60000;
-    const gaps = overTime ? [] : lane.gaps.filter(g => g.toMs - Math.max(g.fromMs, now) >= 15 * 60000);
+    // Nor in its last minute (owner, 29 November: "how does it show free now?" — Lane 2 at 2:21 PM, its game due to end then): Free
+    // soon, When the current game ends, and no gap from now until someone ends it.
+    const ending = playing && lane.game.estimateMs <= now + 60000;
+    const gaps = ending ? [] : lane.gaps.filter(g => g.toMs - Math.max(g.fromMs, now) >= 15 * 60000);
     // Someone booked whose time has passed and who is not here yet is not playing (owner, 15 November: "it looks like shresh is
     // playing but the lane, yet to play"): the lane reads Free now, and their line Not here yet.
     const notHere = r => !!r && r.status !== 'waiting' && Number(r.arrivalMs) < now;
     const first = lane.blocks[0], idle = !playing && !!first && first.startMs <= now + 60000 && notHere(state.Reservations.find(x => x.id === first.id));
-    const openAt = gaps[0] ? Math.max(gaps[0].fromMs, now) : lane.freeMs, freeNow = (!overTime && openAt <= now + 60000) || idle;
-    const byGame = playing && !overTime && Math.abs(openAt - lane.game.endMs) < 60000;
+    const openAt = gaps[0] ? Math.max(gaps[0].fromMs, now) : lane.freeMs, freeNow = (!ending && openAt <= now + 60000) || idle;
+    const byGame = playing && !overTime && (ending || Math.abs(openAt - lane.game.endMs) < 60000);
     // As the owner's agreed picture (13 November: "this look too shabby"): the big time, a few words why under it, then the
     // evening as a short timeline, the times in one column, a dot for each (green free, purple booked), the detail small under.
     const reason = overTime ? h('span', { class: 'lane-tile-reason over', text: 'Game over by ' + Math.floor(lane.game.overMs / 60000) + ' min' })
@@ -16965,7 +16971,7 @@ function laneHeader(plan) {
       h('span', { class: 'lane-tile-art', 'aria-hidden': 'true' }),
       h('div', 'lane-tile-text',
         h('span', { class: 'lane-tile-name', text: lane.name }),
-        h('b', { class: 'lane-tile-free' + (freeNow ? ' now' : ''), data: { laneFreeAt: lane.unitId }, text: overTime ? 'Free soon' : freeNow ? 'Free now' : 'Free at ' + (byGame ? '~' : '') + clock(openAt) }),
+        h('b', { class: 'lane-tile-free' + (freeNow ? ' now' : ''), data: { laneFreeAt: lane.unitId }, text: ending ? 'Free soon' : freeNow ? 'Free now' : 'Free at ' + (byGame ? '~' : '') + clock(openAt) }),
         reason,
         rows.length ? h('div', { class: 'lane-steps', data: { laneWhy: lane.unitId } }, rows) : null),
       h('span', { class: 'state ' + (playing ? 'live' : 'free') }, h('i'), playing ? 'In Use' : 'Available'));
@@ -17104,7 +17110,9 @@ function laneSwitchBox(anchor, r) {
     const after = ArenaReservations.lanes(copy, now), mine = after.bookings[r.id];
     const hit = Object.keys(after.bookings).filter(id => id !== r.id).map(id => ({ who: state.Reservations.find(x => x.id === id), was: before.bookings[id], is: after.bookings[id] }))
       .filter(x => x.who && !isWalkIn(x.who) && x.was && x.is.expectedMs - x.was.expectedMs >= 60000).sort((x, y) => x.who.arrivalMs - y.who.arrivalMs)[0];
-    return { unit: u, at: mine ? mine.expectedMs : 0, hit };
+    // A lane whose game is in its last minute or past it is free soon, never free now (owner, 29 November).
+    const game = (before.lanes.find(l => l.unitId === u.id) || {}).game;
+    return { unit: u, at: mine ? mine.expectedMs : 0, hit, soon: !!game && game.estimateMs <= now + 60000 };
   });
   const move = o => runCommand({ type: 'EDIT_RESERVATION', id: r.id, revision: r.revision, customer: r.customer, phone: r.phone, category: r.category, arrivalMs: r.arrivalMs, notes: r.notes || '', players: Number(r.players) || 1, games: Number(r.games) || 1, unitId: o.unit.id }, () => {
     closePopover();
@@ -17113,7 +17121,7 @@ function laneSwitchBox(anchor, r) {
   popover(anchor, h('b', { class: 'popover-title', text: 'Switch ' + r.customer + '’s lane' }),
     h('div', 'lane-switch-list', options.map(o => h('button', { type: 'button', class: 'lane-switch-opt', data: { switchTo: o.unit.id }, onclick: () => move(o) },
       h('span', 'lane-switch-name', icon('Bowling'), h('b', { text: o.unit.name })),
-      h('span', { class: 'lane-switch-when' + (o.at <= now + 60000 ? ' now' : ''), text: o.at <= now + 60000 ? 'Free now' : 'From ' + clock(o.at) }),
+      h('span', { class: 'lane-switch-when' + (o.at <= now + 60000 && !o.soon ? ' now' : ''), text: o.at <= now + 60000 ? (o.soon ? 'Free soon' : 'Free now') : 'From ' + clock(o.at) }),
       o.hit ? h('span', { class: 'lane-switch-warn', text: o.hit.who.customer + ' would start ' + inWords(Math.ceil((o.hit.is.expectedMs - o.hit.was.expectedMs) / 60000)) + ' late' }) : null))),
     h('div', 'popover-foot', btn('Keep ' + ((unitOf(mineNow.unitId || r.unitId) || {}).name || 'this lane'), closePopover, 'quiet', { data: { action: 'keep-lane' } })));
 }
@@ -22485,7 +22493,7 @@ function watchArrivals() {
 // A release while this page is open (owner, 1 November: a counter screen open since before 29 October ran the old app, its
 // saves stuck behind one another until it was refreshed): the page reloads itself into the new one, once nothing is waiting
 // to be saved and no sheet is open, and once for each release (a page and a server released a minute apart never loop).
-const APP_BUILD = "537992debd65";
+const APP_BUILD = "27cfbbea9041";
 let reloadFetching = false, reloadAskedAt = 0;
 // A system added to the branch (Branch.gs units) joins the floor once (owner, 11 November: PS5 9). Sent only to a server of this
 // page's own build, so a page published a few minutes before its server never asks for what that server cannot do yet.
