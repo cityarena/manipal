@@ -4574,8 +4574,9 @@ var ArenaLifecycle=(function(){
    // Every bill left open on a screen cut off goes to Pending by itself (floorPendingDue), under its name or the next Customer letter, kept for the
    // day it was played. Any open screen asks; nothing is kept pending twice, and nothing to do is not an error.
    var kept=0,keptPaise=0,due=floorPendingDue(s,now,c.held);
-   due.forEach(function(t,n){
-    var r=execute(s,{type:'SETTLE_REVIEW',tabId:t.id,settlement:'pay',pending:{name:'',phone:''},discountType:'none',discountValue:0,amountPaise:0,method:'cash'},actor,now,id+'-'+n);
+   // Named by the bill, never by its place in the list, so a screen names it the same (owner, 5 December).
+   due.forEach(function(t){
+    var r=execute(s,{type:'SETTLE_REVIEW',tabId:t.id,settlement:'pay',pending:{name:'',phone:''},discountType:'none',discountValue:0,amountPaise:0,method:'cash'},actor,now,id+'-'+t.id);
     var b=row(s.Bills,r.billId);
     if(b.totalPaise>b.paidPaise){kept++;keptPaise+=b.totalPaise-b.paidPaise;}
    });
@@ -5615,7 +5616,8 @@ var ArenaCorrections = (function () {
       // share in a split booking is still changed on the booking.
       var onTurf = (state.Orders || []).some(function (o) { return o.tabId === tab.id && o.status === 'active' && o.category === 'Turf'; });
       var bookingsHere = (state.TurfBookings || []).filter(function (b) { return b.tabId === tab.id && b.status === 'booked'; });
-      check(!onTurf || (tab.kind === 'turf' && bookingsHere.length > 0 && bookingsHere.every(function (b) { return b.split !== 'yes'; })), 'This is a player’s share of a booking. Change it on the booking.');
+      // A booking's own bill (a screen may not hold an older booking: the bill alone is enough to know it), never a split one's.
+      check(!onTurf || (tab.kind === 'turf' && bookingsHere.every(function (b) { return b.split !== 'yes'; })), 'This is a player’s share of a booking. Change it on the booking.');
       check(!(state.Advances || []).some(function (a) { return a.tabId === tab.id && a.status === 'held'; }), 'Money was paid in advance on this bill. Take it back first.');
       bookingsHere.forEach(function (b) {
         record(state, id + '-b-' + b.id.slice(0, 8), 'booking_void', b.id, 'status', 'booked', 'cancelled', why, actor, now);
@@ -5853,7 +5855,12 @@ var ArenaViews = (function () {
     var turfTabs = {};
     if (typeof ArenaTurf !== 'undefined') {
       var shown = {};
-      ArenaTurf.live(state, now, null).forEach(function (b) { shown[b.id] = true; if (b.tabId) turfTabs[b.tabId] = true; });
+      // Every booking a screen shows (those owing too, however old), so it works each one's colour out as the server does (owner,
+      // 5 December: an older booking still owing showed open on a screen, part paid on the server).
+      var owedEarly = {};
+      (state.Bills || []).forEach(function (b) { if (b.totalPaise > b.paidPaise && details[b.id]) owedEarly[details[b.id].tabId] = true; });
+      (state.Tabs || []).forEach(function (t) { if (t.status === 'open' && (t.kind === 'turf' || t.kind === 'turf_player')) owedEarly[t.id] = true; });
+      ArenaTurf.live(state, now, owedEarly).forEach(function (b) { shown[b.id] = true; if (b.tabId) turfTabs[b.tabId] = true; });
       (state.TurfPlayers || []).forEach(function (p) { if (shown[p.bookingId] && p.tabId) turfTabs[p.tabId] = true; });
       // A booking's bill still open, however old: its bills (a voided one too) come with it, so a screen decides about it as the server.
       (state.Tabs || []).forEach(function (t) { if (t.status === 'open' && (t.kind === 'turf' || t.kind === 'turf_player')) turfTabs[t.id] = true; });
@@ -5880,12 +5887,20 @@ var ArenaViews = (function () {
     (state.Settings || []).forEach(function (r) { if (String(r.id).indexOf('academy-') === 0) academyIds[String(r.id).slice(8)] = true; });
     (state.CreditTransfers || []).forEach(function (t) { if (academyIds[t.accountId] && Number(t.createdMs) >= now - 120 * 86400000 && details[t.billId]) owedTabs[details[t.billId].tabId] = true; });
     var turfLive = typeof ArenaTurf !== 'undefined' ? ArenaTurf.live(state, now, owedTabs) : [];
+    // The bill of every booking shown (and each player's), however it stands (closed, carried to a later booking), so a screen knows
+    // it is closed: never taking a carried booking for open, nor letting items be added to a bill already closed (owner, 5 December).
+    turfLive.forEach(function (b) { if (b.tabId) tabs[b.tabId] = true; });
+    (state.TurfPlayers || []).forEach(function (p) { if (p.tabId && turfLive.some(function (b) { return b.id === p.bookingId; })) tabs[p.tabId] = true; });
+    var carryLines = {};
+    (state.Carries || []).forEach(function (c) { if (c.orderId) carryLines[c.orderId] = true; });
     var out = {
       Equipment: state.Equipment || [],
       Sessions: (state.Sessions || []).filter(function (s) { return s.status === 'active'; }),
       Tabs: (state.Tabs || []).filter(function (t) { return has(tabs, t.id); }),
       Segments: segments,
-      Orders: (state.Orders || []).filter(function (o) { return has(tabs, o.tabId); }),
+      // And each line a bill was carried onto, so a screen knows whether the carry still stands (owner, 5 December: once the bill it
+      // was carried onto was voided, a screen still took it for moved and refused to collect it).
+      Orders: (state.Orders || []).filter(function (o) { return has(tabs, o.tabId) || has(carryLines, o.id); }),
       // Which player or game each item was bought for, so it can follow them.
       OrderOwners: (state.OrderOwners || []).filter(function (w) { return has(segmentIds, w.segmentId); }),
       // Players still being settled, and those who stopped earlier with their charge kept on a bill still open.
@@ -6416,7 +6431,10 @@ var ArenaReports = (function () {
     (state.Corrections || []).forEach(function (c) {
       if (c.kind !== 'payment_reversal') return;
       var original = (state.Payments || []).find(function (x) { return x.id === c.targetId; }), back = (state.Payments || []).find(function (x) { return x.id === c.id; });
-      if (original && back && dateKeyOf(state, original.createdMs) === dateKeyOf(state, back.createdMs)) { undoneSameDay[original.id] = true; undoneSameDay[back.id] = true; }
+      // So is one taken in and given back within the dates shown, on any days of them (owner, 5 December: over a range, Left pending
+      // missed what was taken back and said it as Other money received): it came and went.
+      var bothShown = original && back && inRange(original.createdMs, fromMs, toMs) && inRange(back.createdMs, fromMs, toMs);
+      if (original && back && (bothShown || dateKeyOf(state, original.createdMs) === dateKeyOf(state, back.createdMs))) { undoneSameDay[original.id] = true; undoneSameDay[back.id] = true; }
     });
     // Payments fill a bill's parts in order (owner, 6 November: "how is the turf money 702.97"): a balance it brought from an
     // earlier bill first, then the turf and the games, then snacks, beverages and ice cream, each up to what is still owed on
@@ -6670,7 +6688,26 @@ var ArenaReports = (function () {
         });
         return Object.keys(byPlace).map(function (k) { return byPlace[k]; }).filter(function (x) { return x.paise; });
       };
+      // A payment on a bill voided since keeps its place on the day it was paid (owner, 5 December: a bill paid one day and voided the next
+      // left the earlier day's Reconciliation short of the money really taken): its lines are gone, so where the bill belonged says it.
+      // This side's part of a payment: what it filled on this side of the bill, as the paid side counts it (owner, 5 December: a
+      // badminton share carried onto a pool bill, paid over two days, was split by the bill's proportions here and by what each
+      // payment filled there, ₹40 on the wrong side); with nothing filled, the bill's proportion.
+      var filledHere = function (detail, pay, amount) {
+        var each = fill(detail).each, got = each[pay.id], sum = 0;
+        // Known to the bill's fill: what it filled on this side, nothing if it filled only the other side's parts.
+        if (got) { Object.keys(got).forEach(function (k) { sum += got[k]; }); return sum; }
+        return Math.round(amount * share(detail));
+      };
       var shares = function (pay, found) {
+        var out = sharesOf(pay, found), on = pay.billId ? details[pay.billId] : null;
+        if (out.length || !on || !(pay.amountPaise > 0) || !ArenaCore.isVoidedBill(state, on.id)) return out;
+        var home = voidedHome(on), one = {};
+        if (home.side !== side.name) return [];
+        one[home.at[1]] = pay.amountPaise;
+        return [{ place: home.at[0], as: home.at[1], paise: pay.amountPaise, by: one }];
+      };
+      var sharesOf = function (pay, found) {
         var amount = pay.amountPaise, as = found.as || '', detail = pay.billId ? details[pay.billId] : null;
         if (as === 'advance') {
           var advance = (state.Advances || []).find(function (a) { return pay.id === a.id || pay.id === a.id + '-refund' || pay.id.indexOf(a.id + '-used-') === 0; });
@@ -6692,14 +6729,20 @@ var ArenaReports = (function () {
           var undo = (state.Corrections || []).find(function (c) { return c.kind === 'payment_reversal' && c.id === pay.id; });
           var original = undo && (state.Payments || []).find(function (x) { return x.id === undo.targetId; });
           if (!original || !(original.amountPaise > 0)) return [];
-          return shares(original, classify(original)).map(function (s) { var back = Math.round(s.paise * amount / original.amountPaise); return { place: s.place, as: 'reversed', paise: back, by: fitBy(back, s.by) }; });
+          var placed = shares(original, classify(original)).map(function (s) { var back = Math.round(s.paise * amount / original.amountPaise); return { place: s.place, as: 'reversed', paise: back, by: fitBy(back, s.by) }; });
+          // A bill voided since (owner, 5 December: a paid bill of an earlier day voided left the money handed back out of its side's
+          // Reconciliation): its lines are gone, so the money goes back off the side the bill belongs to.
+          var paidOn = original.billId ? details[original.billId] : null;
+          if (placed.length || !paidOn || !ArenaCore.isVoidedBill(state, paidOn.id)) return placed;
+          var home = voidedHome(paidOn);
+          return home.side === side.name ? spread2(amount, 'reversed', {}, home.at) : [];
         }
-        if (as === 'pending' || !found.parts) return detail ? spread2(Math.round(amount * share(detail)), 'pending', fill(detail).each[pay.id] || {}, side.home(detail)) : [];
+        if (as === 'pending' || !found.parts) return detail ? spread2(filledHere(detail, pay, amount), 'pending', fill(detail).each[pay.id] || {}, side.home(detail)) : [];
         var bill = details[found.billId];
         if (!bill) return [];
         var filled = fillOf(found.billId, found.parts)[pay.id] || {}, payDay = dateKeyOf(state, pay.createdMs), out2 = [];
         var keys = Object.keys(filled).filter(function (k) { return filled[k] !== 0; });
-        if (!keys.length) return spread2(Math.round(amount * share(bill)), 'pending', fill(bill).each[pay.id] || {}, side.home(bill));
+        if (!keys.length) return spread2(filledHere(bill, pay, amount), 'pending', fill(bill).each[pay.id] || {}, side.home(bill));
         keys.forEach(function (k) {
           var at = k.lastIndexOf('@'), name = at < 0 ? k : k.slice(0, at), playDay = at < 0 ? payDay : k.slice(at + 1);
           var place = side.place(bill, name), fine = place ? side.fine(name, place) : '';
@@ -6768,6 +6811,7 @@ var ArenaReports = (function () {
 
     // Badminton and pickleball: a bill is theirs as tabPlace says, each part as ownedShare says.
     var courtSide = makeSide({
+      name: 'courts',
       own: ownedShare,
       // Snacks, beverages and ice cream are a source of their own (owner, 14 November: "its different source of income no … same needs
       // to be applied to badminton+pickleball as well"): those sold through the courts in one Snacks & drinks of this side.
@@ -6793,8 +6837,24 @@ var ArenaReports = (function () {
       homeOfTab[tabId] = turf ? 'Turf' : 'Gaming floor';
       return homeOfTab[tabId];
     };
+    // Where a voided bill belonged, its lines being void: a court booking's court, the turf, a game, or snacks (owner, 5 December).
+    var voidedHome = function (detail) {
+      var court = '', snack = '';
+      (ordersBy[detail.tabId] || []).forEach(function (o) {
+        if (!court && (o.category === 'Turf' || o.category === 'Rentals')) court = bookingPlace[ArenaTurf.meta(o).bookingId] || '';
+        if (!court && o.category === 'Membership') court = memberPlace(o) || '';
+        if (!snack && SHARED.indexOf(o.category) >= 0) snack = o.category;
+      });
+      var game = (segmentsBy[detail.tabId] || []).find(function (x) { return units[x.unitId]; });
+      if (court && court !== 'Turf') return { side: 'courts', at: [court, 'court'] };
+      if (court === 'Turf') return { side: 'floor', at: ['Turf', 'court'] };
+      if (game) return { side: 'floor', at: ['Gaming floor', units[game.unitId]] };
+      if (snack) return { side: saleFor[detail.tabId] ? 'courts' : 'floor', at: [SNACKS, snack] };
+      return { side: 'floor', at: ['Gaming floor', 'PS5'] };
+    };
     var gameOfTab = function (tabId) { var g = (segmentsBy[tabId] || []).find(function (x) { return x.status !== 'void' && units[x.unitId]; }); return g ? units[g.unitId] : 'PS5'; };
     var floorSide = makeSide({
+      name: 'floor',
       own: function (detail) { var courts = tabPlace(detail.tabId) ? ownedShare(detail) : null; return function (k) { return courts ? 1 - courts(k) : 1; }; },
       place: function (detail, name) { return name === 'turf' ? 'Turf' : GAMING.indexOf(name) >= 0 ? 'Gaming floor' : SHARED.indexOf(name) >= 0 ? SNACKS : OTHER_PLACES.indexOf(name) >= 0 || name === 'pending' ? '' : tabHome(detail.tabId); },
       fine: function (name, place) { return place === 'Turf' && name === 'turf' ? 'court' : name === 'Rentals' ? 'rentals' : name === 'Membership' ? 'membership' : SHARED.indexOf(name) >= 0 || GAMING.indexOf(name) >= 0 ? name : ''; },
@@ -6937,6 +6997,10 @@ var ArenaReports = (function () {
         Object.keys(sums).forEach(function (as) {
           if (!sums[as]) return;
           var detail = pay.billId ? details[pay.billId] : null, held = !detail && (state.Advances || []).find(function (a) { return a.id === pay.id; });
+          // A bill of these dates is counted with them, paid for these dates' bills, never also named as pending collected or an
+          // advance (owner, 5 December: over a range, a booking played on its first day and collected from Pending on the next
+          // was counted twice).
+          if ((as === 'pending' || as === 'advance') && detail && billDay(detail) >= firstDay && billDay(detail) <= lastDay) return;
           var tabId = detail ? detail.tabId : held ? held.tabId : '';
           lists[as].push({ customer: piece.found.customer || (tabs[tabId] || {}).customer || 'Walk-in', number: pay.billId ? refNumber[pay.billId] || '' : refNumber[pay.id] || '', billId: pay.billId || '', at: pay.createdMs, place: place[as] || '', bookingId: tabId ? bookingOfTab(tabId) : '', method: pay.method, paise: as === 'reversed' ? -sums[as] : sums[as] });
         });
@@ -7969,7 +8033,7 @@ var ArenaTurf = (function () {
           var openTab = tabOf(state, b.tabId);
           (state.Orders || []).filter(function (o) { return o.tabId === openTab.id && o.status === 'active'; }).forEach(function (o, k) {
             if (o.category === 'Turf' || o.category === 'Carried') voidLine(o, 'Void · ' + gone.reason);
-            else ArenaSales.execute(state, { type: 'UPDATE_ORDER', id: o.id, revision: o.revision, quantity: 0, reason: 'Void · ' + gone.reason }, actor, now, id + '-void-' + n + '-' + k);
+            else ArenaSales.execute(state, { type: 'UPDATE_ORDER', id: o.id, revision: o.revision, quantity: 0, reason: 'Void · ' + gone.reason }, actor, now, id + '-void-' + b.id + '-' + k);
           });
           openTab.status = 'void';
           b.status = 'cancelled';
@@ -7981,7 +8045,8 @@ var ArenaTurf = (function () {
         }
         var st = settlement(state, b).state;
         if (st !== 'open' && st !== 'part') return;
-        var done = keepPending(state, b, '', actor, now, id + '-' + n);
+        // Named by the booking, never by its place in the list, so a screen (holding fewer bookings) names it the same (owner, 5 December).
+        var done = keepPending(state, b, '', actor, now, id + '-' + b.id);
         kept += done.waiting;
         keptPaise += done.total;
       });
@@ -7999,10 +8064,10 @@ var ArenaTurf = (function () {
         if (coaching && !cmd.playerId && b.split !== 'yes' && !leadOf(state, b) && status.state !== 'settled' && status.state !== 'pending') {
           var mainTab = tabOf(state, b.tabId);
           if (!mainTab || (mainTab.status === 'open' && !playing(state, mainTab.id))) {
-            ensureMain(state, b, now, id + '-' + n);
-            sync(state, b, now, id + '-' + n);
+            ensureMain(state, b, now, id + '-' + b.id);
+            sync(state, b, now, id + '-' + b.id);
             var open1 = tabOf(state, b.tabId);
-            ArenaLifecycle.execute(state, { type: 'SETTLE_REVIEW', tabId: open1.id, settlement: 'credit', discountType: 'none', discountValue: 0, amountPaise: 0, method: 'cash', accountId: coaching.accountId, unpaidItems: goodsOf(state, open1.id) }, actor, now, id + '-due-' + n);
+            ArenaLifecycle.execute(state, { type: 'SETTLE_REVIEW', tabId: open1.id, settlement: 'credit', discountType: 'none', discountValue: 0, amountPaise: 0, method: 'cash', accountId: coaching.accountId, unpaidItems: goodsOf(state, open1.id) }, actor, now, id + '-due-' + b.id);
             posted++;
           }
         }
@@ -8010,7 +8075,7 @@ var ArenaTurf = (function () {
           var mark = accountOf(state, p.id), t = tabOf(state, p.tabId);
           if (!mark || !t || t.status !== 'open' || playing(state, t.id) || !(state.Orders || []).some(function (o) { return o.tabId === t.id && o.status === 'active'; })) return;
           if (cmd.playerId && p.id !== cmd.playerId) return;
-          ArenaLifecycle.execute(state, { type: 'SETTLE_REVIEW', tabId: t.id, settlement: 'credit', discountType: 'none', discountValue: 0, amountPaise: 0, method: 'cash', accountId: mark.accountId, unpaidItems: goodsOf(state, t.id) }, actor, now, id + '-due-' + n + '-' + k);
+          ArenaLifecycle.execute(state, { type: 'SETTLE_REVIEW', tabId: t.id, settlement: 'credit', discountType: 'none', discountValue: 0, amountPaise: 0, method: 'cash', accountId: mark.accountId, unpaidItems: goodsOf(state, t.id) }, actor, now, id + '-due-' + b.id + '-' + p.id);
           posted++;
         });
       });
@@ -22180,13 +22245,15 @@ function setConfirmed(serverState, serverVersion) {
 // the direct connection drop it, so the hidden connection cannot send it otherwise (owner, 29 October: a save sent again
 // without its empty fields was refused as different).
 const plainCommand = command => JSON.parse(JSON.stringify(command));
+const SCREEN_LACKS = /^(Record|Booking) not found\.$/;
 function trySaveHere(command) {
   if (!confirmed || !state || typeof ArenaCore === 'undefined') return null;
   const item = { id: crypto.randomUUID(), command: plainCommand(command), at: nowMs() };
   let out;
   try { out = predict(state, item); }
   catch (e) {
-    if (e.userFacing && e.message !== 'Record not found.') return { refused: e.message };
+    // Something this screen does not hold (an older day's booking opened from its board) is the server's to decide (owner, 5 December).
+    if (e.userFacing && !SCREEN_LACKS.test(e.message)) return { refused: e.message };
     // Said in the console, so a save that keeps going the slow way can be traced.
     console.warn('[City Arena] ' + command.type + ' could not be worked out on screen (' + e.message + '); the server saves it');
     return null;
@@ -22557,7 +22624,7 @@ function watchArrivals() {
 // A release while this page is open (owner, 1 November: a counter screen open since before 29 October ran the old app, its
 // saves stuck behind one another until it was refreshed): the page reloads itself into the new one, once nothing is waiting
 // to be saved and no sheet is open, and once for each release (a page and a server released a minute apart never loop).
-const APP_BUILD = "2f7ed7254e51";
+const APP_BUILD = "6ec43121dd06";
 let reloadFetching = false, reloadAskedAt = 0;
 // A system added to the branch (Branch.gs units) joins the floor once (owner, 11 November: PS5 9). Sent only to a server of this
 // page's own build, so a page published a few minutes before its server never asks for what that server cannot do yet.
