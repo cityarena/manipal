@@ -4369,7 +4369,8 @@ var ArenaLifecycle=(function(){
   (s.Advances||[]).forEach(function(a){if(a.status==='held')held[a.tabId]=(held[a.tabId]||0)+a.amountPaise;});
   (s.Segments||[]).forEach(function(g){if(g.status==='void')return;any[g.tabId]=true;total[g.tabId]=(total[g.tabId]||0)+(Number(g.totalPaise)||0);if(g.status==='active')playing[g.tabId]=true;last[g.tabId]=Math.max(last[g.tabId]||0,Number(g.endMs)||0,Number(g.startMs)||0);});
   (s.Orders||[]).forEach(function(o){if(o.status!=='active')return;any[o.tabId]=true;total[o.tabId]=(total[o.tabId]||0)+(Number(o.totalPaise)||0);last[o.tabId]=Math.max(last[o.tabId]||0,Number(o.createdMs)||0);});
-  return (s.Tabs||[]).filter(function(t){return t.status==='open'&&!mine[t.id]&&any[t.id]&&!playing[t.id]&&!turf[t.id]&&(held[t.id]||0)<=(total[t.id]||0)&&Math.max(last[t.id]||0,Number(t.createdMs)||0)+FLOOR_PENDING_AFTER_MS<=now;});
+  // A court or turf bill by its own mark too, so a screen without its booking never takes it for a gaming bill (owner, 5 December).
+  return (s.Tabs||[]).filter(function(t){return t.status==='open'&&!mine[t.id]&&any[t.id]&&!playing[t.id]&&!turf[t.id]&&t.kind!=='turf'&&t.kind!=='turf_player'&&(held[t.id]||0)<=(total[t.id]||0)&&Math.max(last[t.id]||0,Number(t.createdMs)||0)+FLOOR_PENDING_AFTER_MS<=now;});
  }
  function lines(s,id){return s.Segments.concat(s.Orders||[]).filter(function(g){return g.tabId===id;});}
  // The rest of a bill when some players stop (owner, 21 October): ended time and items owned by nobody still playing (a bill
@@ -5585,7 +5586,8 @@ var ArenaCorrections = (function () {
   function voidItems(state, items, why, actor, now, id) {
     items.forEach(function (o, i) {
       var carried = o.category === 'Carried' && (state.Carries || []).some(function (c) { return c.orderId === o.id; });
-      if (carried) {
+      // A booking's own charge goes with the booking (its line is the booking's, never put back in stock).
+      if (carried || o.category === 'Turf') {
         o.status = 'void';
         o.revision = Number(o.revision || 1) + 1;
         return;
@@ -5607,7 +5609,21 @@ var ArenaCorrections = (function () {
     // visit is voided too (items back in stock), so nothing is charged and nothing is left to collect. A turf booking's bill
     // only opens again; the booking is changed or cancelled on the turf.
     if (cmd.whole === true && tab) {
-      check(!(state.Orders || []).some(function (o) { return o.tabId === tab.id && o.status === 'active' && o.category === 'Turf'; }), 'This is a turf booking’s bill. Change or cancel the booking on the turf.');
+      // A court or turf booking's own bill, one payer, cancelled the same way (owner, 5 December: "void means cancel only"; three
+      // Pending bills voided at 4:26 PM opened their bookings of 1 and 3 December again, and every screen took them for gaming
+      // bills): the booking's charge and items voided, items back in stock, the booking cancelled, nothing charged. A player's
+      // share in a split booking is still changed on the booking.
+      var onTurf = (state.Orders || []).some(function (o) { return o.tabId === tab.id && o.status === 'active' && o.category === 'Turf'; });
+      var bookingsHere = (state.TurfBookings || []).filter(function (b) { return b.tabId === tab.id && b.status === 'booked'; });
+      check(!onTurf || (tab.kind === 'turf' && bookingsHere.length > 0 && bookingsHere.every(function (b) { return b.split !== 'yes'; })), 'This is a player’s share of a booking. Change it on the booking.');
+      check(!(state.Advances || []).some(function (a) { return a.tabId === tab.id && a.status === 'held'; }), 'Money was paid in advance on this bill. Take it back first.');
+      bookingsHere.forEach(function (b) {
+        record(state, id + '-b-' + b.id.slice(0, 8), 'booking_void', b.id, 'status', 'booked', 'cancelled', why, actor, now);
+        b.status = 'cancelled';
+        b.reason = 'Void · ' + why;
+        b.updatedMs = now;
+        b.revision = Number(b.revision || 1) + 1;
+      });
       (state.Segments || []).filter(function (g) { return g.tabId === tab.id && g.status !== 'void'; }).forEach(function (segment, i) {
         record(state, id + '-s' + i, 'segment_void', segment.id, 'status', JSON.stringify({ status: segment.status, startMs: segment.startMs, endMs: segment.endMs, totalPaise: segment.totalPaise }), 'void', why, actor, now);
         if (segment.status === 'active') segment.endMs = now;
@@ -5693,7 +5709,7 @@ var ArenaCorrections = (function () {
   // action 'void': a paid bill cancelled completely in one save (owner, 24 November: voiding a paid bill took Correct charges, then Void
   // bill, two reasons and two saves, "its confusing, and it takes very long"): every payment taken at the counter taken back, then every
   // timer and item voided, items back in stock, the visit closed, nothing charged. Not for money paid in advance or left by another
-  // player (really received), nor a turf booking's bill (changed or cancelled on the turf).
+  // player (really received); a booking's own bill cancels the booking with it, a player's share is changed on the booking.
   function correctBill(state, cmd, actor, now, id) {
     var bill = row(state.Bills, cmd.billId), why = reason(cmd.reason);
     check(cmd.action === 'payment' || cmd.action === 'charges' || cmd.action === 'void', 'Choose what to correct.');
@@ -5707,7 +5723,9 @@ var ArenaCorrections = (function () {
     });
     if (cmd.action === 'void') {
       var voidDetail = (state.BillDetails || []).find(function (d) { return d.id === bill.id; });
-      check(!!voidDetail && !(state.Orders || []).some(function (o) { return o.tabId === voidDetail.tabId && o.status === 'active' && o.category === 'Turf'; }), 'This is a turf booking’s bill. Change or cancel the booking on the turf.');
+      // A booking's own bill is voided as any bill, the booking cancelled with it (owner, 5 December: "void means cancel only");
+      // voidBill refuses a player's share of a split booking.
+      check(!!voidDetail, 'This bill was not found.');
     }
     counter.forEach(function (p, i) { reversePayment(state, { paymentId: p.id, reason: why }, actor, now, id + '-back-' + i); });
     if (cmd.action === 'void') {
@@ -5837,6 +5855,8 @@ var ArenaViews = (function () {
       var shown = {};
       ArenaTurf.live(state, now, null).forEach(function (b) { shown[b.id] = true; if (b.tabId) turfTabs[b.tabId] = true; });
       (state.TurfPlayers || []).forEach(function (p) { if (shown[p.bookingId] && p.tabId) turfTabs[p.tabId] = true; });
+      // A booking's bill still open, however old: its bills (a voided one too) come with it, so a screen decides about it as the server.
+      (state.Tabs || []).forEach(function (t) { if (t.status === 'open' && (t.kind === 'turf' || t.kind === 'turf_player')) turfTabs[t.id] = true; });
     }
     var bills = (state.Bills || []).filter(function (b) {
       var d = details[b.id];
@@ -5851,6 +5871,9 @@ var ArenaViews = (function () {
     // Visits with a bill still owing: their turf bookings come too, whatever the day, for the Pending list.
     var owedTabs = {};
     bills.forEach(function (b) { if (b.totalPaise > b.paidPaise && details[b.id]) owedTabs[details[b.id].tabId] = true; });
+    // A booking whose bill (or a player's) is still open, however old, is on every screen too (owner, 5 December: three bookings of 1
+    // and 3 December opened again were not, so every screen took their open bills for gaming bills and kept moving them to Pending).
+    (state.Tabs || []).forEach(function (t) { if (t.status === 'open' && (t.kind === 'turf' || t.kind === 'turf_player')) owedTabs[t.id] = true; });
     // An academy's bookings on its account come too, for 120 days, so its balance opened out names each day and court even once paid
     // off (owner, 16 November: "breakdown of cost with the date and court they booked").
     var academyIds = {};
@@ -6017,6 +6040,8 @@ var ArenaViews = (function () {
         return { id: a.id, number: number(state, a.id), amountPaise: given, method: a.method, createdMs: a.createdMs, towards: towards ? towards.customer : '' };
       }) : [],
       transfer: transfer ? { accountId: transfer.accountId, account: account ? account.name : '', amountPaise: transfer.amountPaise, createdMs: transfer.createdMs } : null,
+      // A split booking's own bill is changed on the booking, never voided with it (owner, 5 December).
+      turfSplit: !!tab && (state.TurfBookings || []).some(function (b) { return b.tabId === tab.id && b.split === 'yes'; }),
       carry: (function () { var c = ArenaCore.carryOf(state, billId), to = c ? (state.TurfBookings || []).find(function (b) { return b.id === c.bookingId; }) : null; return c ? { amountPaise: c.amountPaise, dateKey: to ? to.dateKey : '', tabId: c.tabId, createdMs: c.createdMs } : null; })(),
       corrections: (state.Corrections || []).filter(function (c) { return has(ids, c.targetId); }),
       pauses: lines ? (state.Pauses || []).filter(function (p) { return (state.Segments || []).some(function (g) { return g.id === p.segmentId && g.tabId === tab.id; }); }) : []
@@ -7746,6 +7771,19 @@ var ArenaTurf = (function () {
   // One payer whose bill is not made yet or still open (a closed one, paid in part or pending, is collected as it is).
   function billOpen(state, booking) { var main = tabOf(state, booking.tabId); return !main || main.status === 'open'; }
   // Pending: each open bill of the booking (or of one player) closed with nothing paid, to wait under Credit → Pending.
+  // Before 6 December a booking's bill voided opened the booking again (owner, 1 November); since then void cancels it (owner,
+  // 5 December). A booking left open by such a void: its one-payer bill still open, nothing on it paid or held, and its last bill one
+  // voided before then. Its void correction (with the reason typed) is returned.
+  var VOID_CANCELS_FROM_MS = Date.parse('2026-12-06T00:00:00+05:30');
+  function voidedBefore(state, booking) {
+    var t = booking.tabId ? tabOf(state, booking.tabId) : null;
+    if (!t || t.status !== 'open' || t.kind !== 'turf' || booking.split === 'yes' || held(state, t.id) || playing(state, t.id)) return null;
+    var details = (state.BillDetails || []).filter(function (d) { return d.tabId === t.id; });
+    if (!details.length || details.some(function (d) { return !ArenaCore.isVoidedBill(state, d.id); })) return null;
+    var voids = (state.Corrections || []).filter(function (c) { return c.kind === 'bill_void' && details.some(function (d) { return d.id === c.targetId; }); }).sort(function (x, y) { return x.createdMs - y.createdMs; });
+    var last = voids[voids.length - 1];
+    return last && Number(last.createdMs) < VOID_CANCELS_FROM_MS ? last : null;
+  }
   function keepPending(state, booking, playerId, actor, now, id) {
     var waiting = 0, total = 0;
     if (!playerId && booking.split !== 'yes' && billOpen(state, booking)) { ensureMain(state, booking, now, id); sync(state, booking, now, id); }
@@ -7919,17 +7957,35 @@ var ArenaTurf = (function () {
       // anything"; 17 November 11 PM was tried and taken back on 20 November: "Pending, goes after 12am, not 11pm"). An academy's
       // slot goes to its account instead; a slot paid with another is moved with it. Any open screen asks; nothing is kept pending
       // twice, and nothing to do is not an error.
-      var today = dateKeyOf(now), kept = 0, keptPaise = 0;
+      var today = dateKeyOf(now), kept = 0, keptPaise = 0, cancelled = 0;
       var over = function (b) { return b.dateKey < today; };
       booked(state).forEach(function (b, n) {
         if (!over(b) || leadOf(state, b) || accountOf(state, b.id)) return;
+        // Voided before void meant cancel (owner, 5 December: "void means cancel only" … "he fucking voided it right?"): a booking
+        // whose own bill was voided before then, still open, unpaid and with nothing taken in advance, is cancelled as the void meant,
+        // never kept pending again.
+        var gone = voidedBefore(state, b);
+        if (gone) {
+          var openTab = tabOf(state, b.tabId);
+          (state.Orders || []).filter(function (o) { return o.tabId === openTab.id && o.status === 'active'; }).forEach(function (o, k) {
+            if (o.category === 'Turf' || o.category === 'Carried') voidLine(o, 'Void · ' + gone.reason);
+            else ArenaSales.execute(state, { type: 'UPDATE_ORDER', id: o.id, revision: o.revision, quantity: 0, reason: 'Void · ' + gone.reason }, actor, now, id + '-void-' + n + '-' + k);
+          });
+          openTab.status = 'void';
+          b.status = 'cancelled';
+          b.reason = 'Void · ' + gone.reason;
+          b.updatedMs = now;
+          b.revision = Number(b.revision || 1) + 1;
+          cancelled++;
+          return;
+        }
         var st = settlement(state, b).state;
         if (st !== 'open' && st !== 'part') return;
         var done = keepPending(state, b, '', actor, now, id + '-' + n);
         kept += done.waiting;
         keptPaise += done.total;
       });
-      return { posted: kept, amountPaise: keptPaise, noop: !kept, message: kept ? 'Pending ' + (keptPaise / 100) + ' from earlier days.' : 'Nothing is due to pending.' };
+      return { posted: kept, cancelled: cancelled, amountPaise: keptPaise, noop: !kept && !cancelled, message: kept ? 'Pending ' + (keptPaise / 100) + ' from earlier days.' : cancelled ? 'Voided bookings cancelled.' : 'Nothing is due to pending.' };
     }
     if (cmd.type === 'TURF_ACCOUNT_DUE') {
       // Academy slots that have ended go to the academy's credit account, with their items named; so do academy players in a
@@ -13245,10 +13301,17 @@ function heldEverywhere() {
   const fresh = Object.keys(settlingSeen.map || {}).filter(id => settlingSeen.at - Number(settlingSeen.map[id]) < ArenaLifecycle.FLOOR_PENDING_AFTER_MS);
   return [...new Set([...heldTabs(), ...fresh])];
 }
+// The same bills are asked about again only after five minutes (owner, 5 December: a screen asked every 10 seconds about bills the server
+// would not move, the Pending list flickering and every save waiting behind it); new ones at once.
+let floorPendingAsked = { key: '', at: 0 };
 function postFloorPendingDue() {
   if (!state || outbox.length || flow.saving() || $('sheet').open || nowMs() - floorPendingTried < 10000) return;
   const held = heldEverywhere();
-  if (!ArenaLifecycle.floorPendingDue(state, nowMs(), held).length) return;
+  const due = ArenaLifecycle.floorPendingDue(state, nowMs(), held);
+  if (!due.length) return;
+  const key = due.map(t => t.id).sort().join(',');
+  if (key === floorPendingAsked.key && nowMs() - floorPendingAsked.at < SWEEP_EVERY_MS) return;
+  floorPendingAsked = { key, at: nowMs() };
   floorPendingTried = nowMs();
   const here = trySaveHere({ type: 'FLOOR_PENDING_DUE', held });
   if (here && !here.refused) render();
@@ -15598,9 +15661,9 @@ async function receiptSheet(billId, back, opts = {}) {
           ...(!data.archived && paidVoidable(data) ? [['Void bill', () => voidPaidSheet(data), true, 'ban']] : []),
           // Nothing paid on it: Void bill cancels it completely, its sessions and items too, nothing charged and the sheet closes
           // (owner, 2 November: "even after clicking void, it still opens this"); Correct charges opens it again to be fixed and
-          // settled. A turf booking's bill: Void bill opens its booking again (owner, 1 November), where the slot is changed or
-          // cancelled.
-          ...(!data.archived && data.status !== 'void' && bill.paidPaise === 0 && !data.transfer ? (data.orders.some(o => o.category === 'Turf')
+          // settled. A booking's own bill (turf or court) is cancelled the same way, the booking with it (owner, 5 December: "void
+          // means cancel only"); a player's share of a split booking opens the booking, where it is changed.
+          ...(!data.archived && data.status !== 'void' && bill.paidPaise === 0 && !data.transfer ? (data.orders.some(o => o.category === 'Turf') && !bookingBill(data)
             ? [['Void bill', () => reasonSheet({ title: 'Void bill ' + data.number, sub: 'The booking opens again.', action: 'Void bill', icon: 'ban', tone: 'bad', command: reason => ({ type: 'VOID_BILL', billId, reason }), then: result => {
               const booking = result.tabId ? turfBookingForTab(result.tabId) : null;
               if (booking) { closeSheet(); render(); return turfDetailSheet(booking.id); }
@@ -15608,7 +15671,7 @@ async function receiptSheet(billId, back, opts = {}) {
             } }), true, 'ban']]
             // Correct bill here only when the menu has not got it already (a bill with payments has it above).
             : [...(correctable(data) && data.payments.length ? [] : [['Correct bill', () => reasonSheet({ title: 'Correct bill · Bill ' + data.number, sub: 'The visit opens again to be corrected and settled.', action: 'Open to correct', icon: 'pencil', command: reason => ({ type: 'VOID_BILL', billId, reason }), then: result => (result.tabId && tabOf(result.tabId) ? settleSheet(result.tabId) : closeSheet()) }), false, 'pencil']]),
-              ['Void bill', () => reasonSheet({ title: 'Void bill ' + data.number, sub: 'Cancelled completely: nothing is charged.', action: 'Void bill', icon: 'ban', tone: 'bad', command: reason => ({ type: 'VOID_BILL', billId, reason, whole: true }), then: result => { closeSheet(); render(); return { text: result.message }; } }), true, 'ban']]) : [])
+              ['Void bill', () => reasonSheet({ title: 'Void bill ' + data.number, sub: data.tab && data.tab.kind === 'turf' ? 'Cancelled completely: nothing is charged and the booking is cancelled.' : 'Cancelled completely: nothing is charged.', action: 'Void bill', icon: 'ban', tone: 'bad', command: reason => ({ type: 'VOID_BILL', billId, reason, whole: true }), then: result => { closeSheet(); render(); return { text: result.message }; } }), true, 'ban']]) : [])
         ], 'Bill actions');
       if (!payable) ui.body.append(h('div', 'bill-head', glyph(stateIcon, stateTone, 'lg'),
         h('div', 'bill-who', h('div', { class: 'who', text: customer }), h('div', { class: 'small muted', data: { billWhen: '1' }, text: [phone, billWhen(data, detail)].filter(Boolean).join(' · ') })),
@@ -15988,11 +16051,12 @@ function correctBillSheet(data, back) {
 // A paid bill voided in one step (owner, 24 November: Correct charges then Void bill, two reasons and two saves, was "confusing, and it
 // takes very long"): the payment taken back and the bill cancelled completely in one save. Not where money was paid in advance or left
 // by another player, nor a turf booking's bill (changed or cancelled on the turf).
-const paidVoidable = data => correctable(data) && data.bill.paidPaise > 0 && !data.orders.some(o => o.category === 'Turf') && reopenable(data);
+const bookingBill = data => !!data.tab && data.tab.kind === 'turf' && !data.turfSplit;
+const paidVoidable = data => correctable(data) && data.bill.paidPaise > 0 && (!data.orders.some(o => o.category === 'Turf') || bookingBill(data)) && reopenable(data);
 function voidPaidSheet(data) {
   reasonSheet({
     title: 'Void bill ' + data.number,
-    sub: 'The payment is taken back and the bill cancelled completely: nothing is charged, the items go back in stock.',
+    sub: 'The payment is taken back and the bill cancelled completely: nothing is charged' + (data.tab && data.tab.kind === 'turf' ? ', the booking is cancelled' : '') + ', the items go back in stock.',
     action: 'Void bill',
     icon: 'ban',
     tone: 'bad',
@@ -22493,7 +22557,7 @@ function watchArrivals() {
 // A release while this page is open (owner, 1 November: a counter screen open since before 29 October ran the old app, its
 // saves stuck behind one another until it was refreshed): the page reloads itself into the new one, once nothing is waiting
 // to be saved and no sheet is open, and once for each release (a page and a server released a minute apart never loop).
-const APP_BUILD = "27cfbbea9041";
+const APP_BUILD = "2f7ed7254e51";
 let reloadFetching = false, reloadAskedAt = 0;
 // A system added to the branch (Branch.gs units) joins the floor once (owner, 11 November: PS5 9). Sent only to a server of this
 // page's own build, so a page published a few minutes before its server never asks for what that server cannot do yet.
