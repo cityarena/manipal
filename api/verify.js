@@ -17,6 +17,11 @@ module.exports = async (req, res) => {
     const good = Number(parts[3]) > now && Number(parts[3]) <= now + 5 * 60000 && same(sign(key, 'login|' + parts[1] + '|' + parts[2] + '|' + parts[3]), parts[4]);
     return res.status(200).json(good ? { ok: true, kind: 'login', username: parts[1], version: parts[2] } : { ok: false });
   }
+  // An owner pass (the owner's PIN, apart from the Reports PIN): owner.<expires>.<signature>.
+  if (parts.length === 3 && parts[0] === 'owner') {
+    const good = Number(parts[1]) > now && same(sign(key, 'owner|' + parts[1]), parts[2]);
+    return res.status(200).json(good ? { ok: true, kind: 'owner', expires: Number(parts[1]) } : { ok: false });
+  }
   // A Reports pass: <expires>.<signature>.
   if (parts.length === 2) {
     const good = Number(parts[0]) > now && same(sign(key, parts[0]), parts[1]);

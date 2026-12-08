@@ -18732,6 +18732,16 @@ function lockReports() {
   reportCache = { key: '', data: null };
   stockCache = { key: '', rows: null };
 }
+// The owner's PIN, apart from the Reports PIN (owner, 8 December: "this should be distinct from reports pin"): asked when a new device
+// signs in and when a device is removed or the limit changed; its pass is good only for that.
+async function askOwnerPass(pin) {
+  let reply;
+  try { reply = await fetch(REPORT_PASS_URL, { method: 'POST', credentials: 'omit', headers: { 'Content-Type': 'text/plain;charset=utf-8' }, body: JSON.stringify({ pin, kind: 'owner' }) }); }
+  catch (e) { throw new Error('Could not reach the PIN check. Check the connection and try again.'); }
+  const data = await reply.json().catch(() => ({}));
+  if (!reply.ok || !data.pass) throw new Error(data.error || 'That PIN is not right.');
+  return data.pass;
+}
 async function askReportPass(pin, remember) {
   let reply;
   try { reply = await fetch(REPORT_PASS_URL, { method: 'POST', credentials: 'omit', headers: { 'Content-Type': 'text/plain;charset=utf-8' }, body: JSON.stringify({ pin, remember }) }); }
@@ -18990,8 +19000,7 @@ const reportsPage = {
       h('p', 'stock-sum', icon('info'), h('span', { text: 'Closing Stock = Opening Stock + New Stock Added + Extra Stock Found − Missing Stock − Total Sold' }))) : null;
     page.append(...[
       sideReport(s, 'floor'),
-      stockPanel,
-      ARENA_BRANCH.devices ? devicesPanel() : ''].filter(Boolean));
+      stockPanel].filter(Boolean));
   }
 };
 
@@ -19155,18 +19164,22 @@ const setupPage = {
   }
 };
 // Approved devices (owner, 24 October: staff phones kept out): each with its name and when it last signed in, renamed or
-// removed (removing signs it out at once), and the most allowed. Kept with Reports, behind the owner's PIN (owner, 24
-// October: "keep it separate, with Reports"); removing and the limit send the pass that opened Reports, which the server
-// checks again. Fetched when Reports opens.
+// removed (removing signs it out at once), and the most allowed. In a Settings tab of its own (owner, 8 December: not in
+// Reports); removing and the limit ask the owner's PIN, apart from the Reports PIN, which the server checks again. Fetched when
+// the tab opens.
 let deviceInfo = { key: '', data: null }, deviceRenaming = '', deviceRemoving = '';
 async function loadDevices(key) {
   try { deviceInfo = { key, data: await rpc('rpcDevices', token) }; }
   catch (e) { deviceInfo = { key, data: null, error: e.message }; }
-  if (page === 'settings' && settingsMode === 'reports') render();
+  if (page === 'settings' && settingsMode === 'devices') render();
 }
 async function changeDevice(change, said) {
   try {
-    if (change.remove || change.limit != null) change.pinPass = reportPass;
+    if (change.remove || change.limit != null) {
+      const box = $('page').querySelector('[data-field=device-owner-pin]');
+      if (!box || !box.value) { notify('error', 'Enter your owner PIN first.'); if (box) box.focus(); return; }
+      change.pinPass = await askOwnerPass(box.value);
+    }
     await rpc('rpcDeviceUpdate', token, change);
     deviceRenaming = '';
     deviceRemoving = '';
@@ -19174,15 +19187,14 @@ async function changeDevice(change, said) {
     notify('success', said);
     render();
   } catch (e) {
-    // The pass has run out: Reports locks and asks for the PIN again.
-    if (/PIN/.test(e.message)) { reportLocked = 'Reports PIN needed.'; keepReportPass('', false); render(); return; }
     notify('error', e.message);
   }
 }
 function devicesPanel() {
   if (deviceInfo.key !== token) loadDevices(token);
   const info = deviceInfo.data, panel = h('section', { class: 'panel', data: { panel: 'devices' } }, h('div', 'panel-head', glyph('PC'), h('h2', { text: 'Devices' })));
-  panel.append(h('p', { class: 'small muted', style: 'margin-bottom:12px', text: 'Only these can open City Arena. A new phone or computer signs in once with your owner PIN.' }));
+  panel.append(h('p', { class: 'small muted', style: 'margin-bottom:12px', text: 'Only these can open City Arena. A new phone or computer signs in once with your owner PIN, which removing a device or changing the limit asks for too.' }));
+  panel.append(field('Owner PIN', h('input', { type: 'password', inputmode: 'numeric', autocomplete: 'off', maxlength: '12', 'aria-label': 'Owner PIN', data: { field: 'device-owner-pin' } })));
   if (!info) { panel.append(h('p', { class: 'small muted', text: deviceInfo.error || 'Checking…' })); return panel; }
   const rows = info.devices.map(d => {
     const tools = h('div', 'device-tools');
@@ -19440,11 +19452,14 @@ const allBillsPage = {
 
 // ---------- Settings: setup, reports, customers and the menu ----------
 let settingsMode = 'rates';
-const SETTINGS_PARTS = { rates: ratesPage, setup: setupPage, reports: reportsPage, customers: customersPage, menu: menuPage };
+// Devices a tab of its own, never behind the Reports PIN (owner, 8 December: "keep devices seperately in settings or anywhere not in
+// reports"): the list is seen by anyone signed in; removing a device or changing the limit asks the owner PIN there.
+const devicesPage = { render(target) { target.append(devicesPanel()); } };
+const SETTINGS_PARTS = { rates: ratesPage, setup: setupPage, reports: reportsPage, customers: customersPage, menu: menuPage, devices: devicesPage };
 const settingsPage = {
   title: 'Settings',
   bar(bar) {
-    bar.append(h('div', 'bar-row', segmented([['rates', 'Rates', 'cash'], ['setup', 'Setup', 'setup'], ['reports', 'Reports', 'reports'], ['customers', 'Customers', 'customers'], ['menu', 'Menu', 'menu']], settingsMode, v => { if (settingsMode === 'reports' && v !== 'reports') leaveReports(); settingsMode = v; render(); }).node));
+    bar.append(h('div', 'bar-row', segmented([['rates', 'Rates', 'cash'], ['setup', 'Setup', 'setup'], ['reports', 'Reports', 'reports'], ['customers', 'Customers', 'customers'], ['menu', 'Menu', 'menu'], ...(ARENA_BRANCH.devices ? [['devices', 'Devices', 'PC']] : [])], settingsMode, v => { if (settingsMode === 'reports' && v !== 'reports') leaveReports(); settingsMode = v; render(); }).node));
     const part = SETTINGS_PARTS[settingsMode];
     if (part.bar) part.bar(bar);
   },
@@ -22624,7 +22639,7 @@ function watchArrivals() {
 // A release while this page is open (owner, 1 November: a counter screen open since before 29 October ran the old app, its
 // saves stuck behind one another until it was refreshed): the page reloads itself into the new one, once nothing is waiting
 // to be saved and no sheet is open, and once for each release (a page and a server released a minute apart never loop).
-const APP_BUILD = "6ec43121dd06";
+const APP_BUILD = "f259205a2e3c";
 let reloadFetching = false, reloadAskedAt = 0;
 // A system added to the branch (Branch.gs units) joins the floor once (owner, 11 November: PS5 9). Sent only to a server of this
 // page's own build, so a page published a few minutes before its server never asks for what that server cannot do yet.
@@ -22805,7 +22820,7 @@ $('loginForm').onsubmit = async e => {
     const device = ARENA_BRANCH.devices ? { key: deviceKey() } : undefined;
     if (device && deviceStepShown()) {
       if (!$('devicePin').value) throw new Error('Enter your owner PIN to approve this device.');
-      device.pinPass = await askReportPass($('devicePin').value, false);
+      device.pinPass = await askOwnerPass($('devicePin').value);
       device.name = $('deviceName').value.trim();
     }
     const username = $('username').value.trim().toLowerCase();
