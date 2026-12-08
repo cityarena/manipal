@@ -19175,11 +19175,6 @@ async function loadDevices(key) {
 }
 async function changeDevice(change, said) {
   try {
-    if (change.remove || change.limit != null) {
-      const box = $('page').querySelector('[data-field=device-owner-pin]');
-      if (!box || !box.value) { notify('error', 'Enter your owner PIN first.'); if (box) box.focus(); return; }
-      change.pinPass = await askOwnerPass(box.value);
-    }
     await rpc('rpcDeviceUpdate', token, change);
     deviceRenaming = '';
     deviceRemoving = '';
@@ -19190,11 +19185,28 @@ async function changeDevice(change, said) {
     notify('error', e.message);
   }
 }
+// Removing a device or changing the limit asks the owner's PIN there and then, in a small box beside what was tapped (owner, 8
+// December: a PIN box left empty above the list, "what the fuck is this?"), never a box kept on the page.
+function ownerPinAsk(anchor, title, change, said, onNo = () => {}) {
+  const pin = h('input', { type: 'password', inputmode: 'numeric', autocomplete: 'off', maxlength: '12', 'aria-label': 'Owner PIN', data: { field: 'device-owner-pin' } });
+  const say = h('p', { class: 'warn-text small', data: { ownerPinSays: '1' } });
+  const yes = async () => {
+    if (!pin.value) { say.textContent = 'Enter your owner PIN.'; pin.focus(); return; }
+    try { change.pinPass = await askOwnerPass(pin.value); }
+    catch (e) { say.textContent = e.message; pin.select(); return; }
+    closePopover();
+    changeDevice(change, said);
+  };
+  const no = () => { closePopover(); onNo(); };
+  pin.onkeydown = e => { if (e.key === 'Enter') yes(); };
+  popover(anchor, h('b', { class: 'popover-title', text: title }), field('Owner PIN', pin), say,
+    h('div', 'popover-foot', btn([icon('check'), 'Confirm'], yes, 'primary', { data: { action: 'owner-pin-yes' } }), btn('No', no, 'quiet', { data: { action: 'owner-pin-no' } })));
+  pin.focus();
+}
 function devicesPanel() {
   if (deviceInfo.key !== token) loadDevices(token);
   const info = deviceInfo.data, panel = h('section', { class: 'panel', data: { panel: 'devices' } }, h('div', 'panel-head', glyph('PC'), h('h2', { text: 'Devices' })));
   panel.append(h('p', { class: 'small muted', style: 'margin-bottom:12px', text: 'Only these can open City Arena. A new phone or computer signs in once with your owner PIN, which removing a device or changing the limit asks for too.' }));
-  panel.append(field('Owner PIN', h('input', { type: 'password', inputmode: 'numeric', autocomplete: 'off', maxlength: '12', 'aria-label': 'Owner PIN', data: { field: 'device-owner-pin' } })));
   if (!info) { panel.append(h('p', { class: 'small muted', text: deviceInfo.error || 'Checking…' })); return panel; }
   const rows = info.devices.map(d => {
     const tools = h('div', 'device-tools');
@@ -19206,7 +19218,7 @@ function devicesPanel() {
       tools.append(btn('Save', () => changeDevice({ id: d.id, name: box.value }, 'Renamed.'), 'primary', { data: { action: 'device-save' } }), btn('Cancel', () => { deviceRenaming = ''; render(); }, 'quiet'));
       setTimeout(() => { box.focus(); box.select(); }, 0);
     } else if (deviceRemoving === d.id) {
-      tools.append(btn([icon('trash'), d.current ? 'Remove and sign out' : 'Remove ' + d.name], () => changeDevice({ id: d.id, remove: true }, d.name + ' removed. It needs your PIN to sign in again.'), 'danger', { data: { action: 'device-remove-yes' } }),
+      tools.append(btn([icon('trash'), d.current ? 'Remove and sign out' : 'Remove ' + d.name], e => ownerPinAsk(e.currentTarget, (d.current ? 'Remove this device and sign out?' : 'Remove ' + d.name + '?'), { id: d.id, remove: true }, d.name + ' removed. It needs your PIN to sign in again.'), 'danger', { data: { action: 'device-remove-yes' } }),
         btn('Cancel', () => { deviceRemoving = ''; render(); }, 'quiet'));
     } else {
       tools.append(iconButton('pencil', 'Rename ' + d.name, () => { deviceRenaming = d.id; deviceRemoving = ''; render(); }, { data: { action: 'device-rename' } }),
@@ -19217,7 +19229,7 @@ function devicesPanel() {
         h('span', { class: 'small muted', text: 'Added ' + when(d.addedMs) + ' · last signed in ' + when(d.lastMs) })),
       tools);
   });
-  const limit = h('select', { 'aria-label': 'Most devices allowed', data: { field: 'device-limit' }, onchange: () => changeDevice({ limit: Number(limit.value) }, Number(limit.value) ? 'At most ' + limit.value + ' devices.' : 'No limit on devices.') },
+  const limit = h('select', { 'aria-label': 'Most devices allowed', data: { field: 'device-limit' }, onchange: () => ownerPinAsk(limit, Number(limit.value) ? 'At most ' + limit.value + ' devices?' : 'No limit on devices?', { limit: Number(limit.value) }, Number(limit.value) ? 'At most ' + limit.value + ' devices.' : 'No limit on devices.', () => render()) },
     [0, 1, 2, 3, 4, 5, 6, 8, 10].map(n => h('option', { value: String(n), selected: n === info.limit }, n ? String(n) : 'No limit')));
   panel.append(h('div', 'device-list', rows.length ? rows : h('p', { class: 'small muted', text: 'No devices yet.' })), field('Most devices allowed', limit));
   return panel;
@@ -22639,7 +22651,7 @@ function watchArrivals() {
 // A release while this page is open (owner, 1 November: a counter screen open since before 29 October ran the old app, its
 // saves stuck behind one another until it was refreshed): the page reloads itself into the new one, once nothing is waiting
 // to be saved and no sheet is open, and once for each release (a page and a server released a minute apart never loop).
-const APP_BUILD = "f259205a2e3c";
+const APP_BUILD = "330b94c471af";
 let reloadFetching = false, reloadAskedAt = 0;
 // A system added to the branch (Branch.gs units) joins the floor once (owner, 11 November: PS5 9). Sent only to a server of this
 // page's own build, so a page published a few minutes before its server never asks for what that server cannot do yet.
