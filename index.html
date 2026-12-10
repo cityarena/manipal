@@ -9180,8 +9180,15 @@ var ArenaArchive = (function () {
   function index(rows) { var map = {}; (rows || []).forEach(function (r) { map[r.id] = r; }); return map; }
   function dateKey(ms) { return new Date(Number(ms) + IST).toISOString().slice(0, 10); }
   function yearOf(ms) { return dateKey(ms).slice(0, 4); }
-  // The previous full month stays live: a run on 1 November moves what was finished before 1 October (India time).
+  // The whole previous month goes (owner, 9 December: "the plan every month on 2nd, the previous month would get archived right?"):
+  // a run in the first night of December moves what was finished before 1 December (India time).
   function cutoff(now) {
+    var d = new Date(now + IST);
+    return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), 1) - IST;
+  }
+  // The save receipts stay a full month longer, from the start of the previous month, so a save sent late is always known and
+  // never made twice (a save sent more than 27 days after it was made is refused).
+  function receiptCutoff(now) {
     var d = new Date(now + IST), y = d.getUTCFullYear(), m = d.getUTCMonth() - 1;
     if (m < 0) { m += 12; y--; }
     return Date.UTC(y, m, 1) - IST;
@@ -9363,7 +9370,7 @@ var ArenaArchive = (function () {
     return rows;
   }
 
-  return { TABLES: TABLES, cutoff: cutoff, select: select, merge: merge, group: group, dateKey: dateKey };
+  return { TABLES: TABLES, cutoff: cutoff, receiptCutoff: receiptCutoff, select: select, merge: merge, group: group, dateKey: dateKey };
 })();
 
 /* ENGINES_END */
@@ -19253,7 +19260,8 @@ function storagePanel(head) {
     h('div', { class: 'meter-bar' + tone, role: 'img', 'aria-label': Math.round(share) + '% of Google’s 10 million cells' }, h('i', { style: 'width:' + Math.max(1, share) + '%' })),
     h('div', 'kv', h('span', { text: 'Archive' }), h('b', { text: info.years.length ? info.years.join(', ') : 'Nothing yet' })),
     h('div', 'kv', h('span', { text: 'Last archived' }), h('b', { text: info.lastRun ? when(info.lastRun) + ' · ' + info.lastMoved + ' records' : 'Not yet' })),
-    h('p', { class: 'small muted', style: 'margin:8px 0 12px', text: info.cutoffMs ? 'Live from ' + month(info.cutoffMs) + '. Finished records older than the previous month move to the archive on the 1st.' : 'Finished records older than the previous month move to the archive on the 1st of each month.' }));
+    ...storageTables(info),
+    h('p', { class: 'small muted', style: 'margin:8px 0 12px', text: info.cutoffMs ? 'Live from ' + month(info.cutoffMs) + '. In the first night of each month the month before moves to the archive.' : 'In the first night of each month the month before moves to the archive.' }));
   let armed = false;
   const go = btn([icon('drive'), 'Archive now'], async () => {
     if (!armed) { armed = true; go.replaceChildren(icon('drive'), 'Tap again to archive now'); return; }
@@ -19287,6 +19295,21 @@ function storagePanel(head) {
   }, '', { data: { action: 'tidy-storage' } });
   panel.append(h('div', 'station-links', go, tidy));
   return panel;
+}
+// What fills the live Sheet, table by table (owner, 9 December: "since archive it shows 4%"): the largest first with their records
+// and share of the cells, the rest together; and the monthly tidy's failure, if it failed.
+const TABLE_WORDS = { Operations: 'Save receipts', Audit: 'History of saves', Segments: 'Games and timers', Orders: 'Items on bills', Tabs: 'Visits', Bills: 'Bills', BillDetails: 'Bill details', Payments: 'Payments', References: 'Bill numbers', TurfBookings: 'Court bookings', TurfPlayers: 'Players on bookings', Customers: 'Customers', Settings: 'Settings', Corrections: 'Corrections', Notes: 'Notes', Endings: 'Ends', Reservations: 'Reservations', Products: 'Menu', OrderOwners: 'Who items were for', Pauses: 'Pauses', Advances: 'Paid in advance', CreditEntries: 'Credit entries', CreditReceipts: 'Credit payments', CreditAllocations: 'Credit payments shared', CreditTransfers: 'Bills on credit', CreditAccounts: 'Credit accounts', CreditDetails: 'Credit account details', Carries: 'Carried balances' };
+function storageTables(info) {
+  if (!Array.isArray(info.tabs) || !info.tabs.length) return [];
+  const pct = cells => { const p = (cells / info.limit) * 100; return p < 0.1 ? 'under 0.1%' : p.toFixed(1) + '%'; };
+  const big = info.tabs.slice(0, 8), rest = info.tabs.slice(8), restCells = rest.reduce((n, x) => n + x.cells, 0);
+  const row = (name, records, cells) => h('div', { class: 'kv', data: { storageTable: name } }, h('span', { text: name + (records != null ? ' · ' + records.toLocaleString('en-IN') + ' records' : '') }), h('b', { text: pct(cells) }));
+  return [
+    h('div', { class: 'group-title', style: 'margin-top:12px', text: 'What fills it' }),
+    ...big.map(x => row(TABLE_WORDS[x.name] || x.name, x.records, x.cells)),
+    ...(rest.length ? [row(rest.length + ' smaller tables', null, restCells)] : []),
+    ...(info.tidyError ? [h('p', { class: 'warn-text small', data: { tidyError: '1' }, text: 'The monthly tidy did not finish on ' + when(Date.parse(info.tidyError.at)) + ': ' + info.tidyError.message }) ] : []),
+  ];
 }
 // Festival wishes for turf booking confirmations: the dates of each one this year, on or off, and the wording.
 // Academies (owner, 20 October): Titans Academy coaches here and pays in a lump sum. Its coaching slots are at its own rate
@@ -22651,7 +22674,7 @@ function watchArrivals() {
 // A release while this page is open (owner, 1 November: a counter screen open since before 29 October ran the old app, its
 // saves stuck behind one another until it was refreshed): the page reloads itself into the new one, once nothing is waiting
 // to be saved and no sheet is open, and once for each release (a page and a server released a minute apart never loop).
-const APP_BUILD = "330b94c471af";
+const APP_BUILD = "65b766e44f50";
 let reloadFetching = false, reloadAskedAt = 0;
 // A system added to the branch (Branch.gs units) joins the floor once (owner, 11 November: PS5 9). Sent only to a server of this
 // page's own build, so a page published a few minutes before its server never asks for what that server cannot do yet.
