@@ -7312,7 +7312,7 @@ var ArenaReports = (function () {
    their own items, settled through the usual checkout. Every amount is an ordinary order on an ordinary tab. */
 var ArenaTurf = (function () {
   'use strict';
-  var types = ['TURF_MEMBER', 'TURF_MEMBER_TAKE', 'TURF_MEMBER_CANCEL', 'TURF_HALF', 'TURF_LINK', 'TURF_RENT', 'TURF_EXTEND', 'TURF_ITEMS_PAY', 'TURF_BOOK', 'TURF_CHANGE', 'TURF_CANCEL', 'TURF_SENT', 'TURF_ITEMS', 'TURF_CHECKOUT', 'TURF_SPLIT', 'TURF_DISCOUNT', 'TURF_PLAYER', 'TURF_MOVE', 'TURF_RATES', 'RATE_EXTRAS', 'TURF_POOL', 'TURF_PAY_ALL', 'TURF_CARRY', 'TURF_CREDIT_ALL', 'TURF_TAKE', 'TURF_FESTIVAL', 'TURF_PENDING', 'TURF_ACADEMY', 'TURF_UNLINK', 'TURF_ACCOUNT_DUE', 'TURF_ADVANCE', 'TURF_HOLD', 'TURF_CONFIRM', 'TURF_SEPARATE', 'TURF_SERIES_EXTEND', 'TURF_ACADEMY_SENT', 'TURF_PENDING_DUE', 'TURF_SWITCH', 'TURF_SPOT', 'PENDING_MOVE', 'PENDING_ADD_ITEMS', 'CARRY_UNDO', 'CARRY_PAY', 'PENDING_PART_PAY', 'PENDING_PART_CREDIT', 'TURF_EARLIER', 'TURF_COACHING', 'CARRY_SPLIT', 'PENDING_SEND', 'CARRY_SEND', 'GROUP_LINKS', 'GROUP_SENT'];
+  var types = ['TURF_MEMBER', 'TURF_MEMBER_TAKE', 'TURF_MEMBER_CANCEL', 'TURF_MEMBER_DISCOUNT', 'TURF_HALF', 'TURF_LINK', 'TURF_RENT', 'TURF_EXTEND', 'TURF_ITEMS_PAY', 'TURF_BOOK', 'TURF_CHANGE', 'TURF_CANCEL', 'TURF_SENT', 'TURF_ITEMS', 'TURF_CHECKOUT', 'TURF_SPLIT', 'TURF_DISCOUNT', 'TURF_PLAYER', 'TURF_MOVE', 'TURF_RATES', 'RATE_EXTRAS', 'TURF_POOL', 'TURF_PAY_ALL', 'TURF_CARRY', 'TURF_CREDIT_ALL', 'TURF_TAKE', 'TURF_FESTIVAL', 'TURF_PENDING', 'TURF_ACADEMY', 'TURF_UNLINK', 'TURF_ACCOUNT_DUE', 'TURF_ADVANCE', 'TURF_HOLD', 'TURF_CONFIRM', 'TURF_SEPARATE', 'TURF_SERIES_EXTEND', 'TURF_ACADEMY_SENT', 'TURF_PENDING_DUE', 'TURF_SWITCH', 'TURF_SPOT', 'PENDING_MOVE', 'PENDING_ADD_ITEMS', 'CARRY_UNDO', 'CARRY_PAY', 'PENDING_PART_PAY', 'PENDING_PART_CREDIT', 'TURF_EARLIER', 'TURF_COACHING', 'CARRY_SPLIT', 'PENDING_SEND', 'CARRY_SEND', 'GROUP_LINKS', 'GROUP_SENT'];
   // Items bought for Team A, Team B or everyone are kept once, as bought, and each player's part is one line on their bill.
   var SHARED = 'Shared items', GROUPS = ['A', 'B', 'all'];
   // Every court of every venue comes from the branch's settings (Branch.gs), switched-off ones included, so old bookings and
@@ -8144,6 +8144,44 @@ var ArenaTurf = (function () {
       takeIntoMember(state, taken, cmd.memberId, m3, now);
       return { bookingId: taken.id, message: 'Counted in ' + m3.customer + '’s membership.' };
     }
+    if (cmd.type === 'TURF_MEMBER_DISCOUNT') {
+      // What was entered as paid for a membership was a discount (owner, 14 December: "that 1900 is discount … if you write paid then,
+      // it will look like we received right"): the payments taken at the counter for it reversed (a payment taken and taken back the
+      // same day is left out of the report), what was really paid, if any, recorded again, and the discount taken off its bill, so what
+      // is left on the member's account stays as it was.
+      var m5 = memberRow(state, cmd.memberId), row5 = (state.Settings || []).find(function (r) { return r.id === 'member-' + cmd.memberId; });
+      check(!!m5 && !m5.cancelledMs, 'That membership is no longer there.');
+      var bill5 = m5.billId ? (state.Bills || []).find(function (x) { return x.id === m5.billId; }) : null;
+      var detail5 = bill5 ? (state.BillDetails || []).find(function (d) { return d.id === bill5.id; }) : null;
+      check(!!bill5 && !!detail5, 'Nothing was paid for this membership.');
+      state.Corrections = state.Corrections || [];
+      var undone5 = {};
+      state.Corrections.forEach(function (c) { if (c.kind === 'payment_reversal') undone5[c.targetId] = true; });
+      var counter5 = (state.Payments || []).filter(function (p) { return p.billId === bill5.id && p.amountPaise > 0 && !undone5[p.id]; });
+      var paid5 = counter5.reduce(function (n, p) { return n + p.amountPaise; }, 0), d5 = cmd.discountPaise;
+      check(paid5 > 0, 'Nothing was paid for this membership.');
+      check(Number.isSafeInteger(d5) && d5 > 0 && d5 <= paid5, 'Enter a discount up to ' + rupees(paid5) + ', what was entered as paid.');
+      counter5.forEach(function (p, i) {
+        state.Payments.push({ id: id + '-back-' + i, billId: bill5.id, amountPaise: -p.amountPaise, method: p.method, createdMs: now });
+        state.Corrections.push({ id: id + '-back-' + i, kind: 'payment_reversal', targetId: p.id, field: 'amountPaise', oldValue: String(p.amountPaise), newValue: '0', reason: 'Was a discount', actor: actor.username || '', createdMs: now });
+        bill5.paidPaise -= p.amountPaise;
+      });
+      var really5 = paid5 - d5, receipt5 = '';
+      if (really5 > 0) {
+        state.Payments.push({ id: id, billId: bill5.id, amountPaise: really5, method: counter5[0].method, createdMs: now });
+        bill5.paidPaise += really5;
+        receipt5 = ArenaCore.nextNumber(state, 'receipt', id, now);
+      }
+      var was5 = Number(detail5.discountPaise || 0);
+      state.Corrections.push({ id: id + '-discount', kind: 'bill_discount', targetId: bill5.id, field: 'discountPaise', oldValue: String(was5), newValue: String(was5 + d5), reason: 'Membership discount', actor: actor.username || '', createdMs: now });
+      detail5.discountPaise = was5 + d5;
+      bill5.totalPaise -= d5;
+      m5.discountPaise = Number(m5.discountPaise || 0) + d5;
+      m5.paidNowPaise = Math.max(0, Number(m5.paidNowPaise || 0) - d5);
+      row5.value = JSON.stringify(m5);
+      return { memberId: cmd.memberId, discountPaise: d5, paidPaise: really5, receiptNumber: receipt5, leftPaise: bill5.totalPaise - bill5.paidPaise,
+        message: rupees(d5) + ' discount on ' + m5.customer + '’s membership' + (really5 ? ' · ' + rupees(really5) + ' paid' : ' · nothing received') + '.' };
+    }
     if (cmd.type === 'TURF_MEMBER_CANCEL') {
       // A membership cancelled (owner, 14 December: "just cancel the membership and remove that 6-7pm ka slot and money"): every hour
       // of it still to come freed on the board (the hours played stay), and its money removed, nothing given back: what was paid for it
@@ -8227,10 +8265,14 @@ var ArenaTurf = (function () {
       var earlier2 = cmd.paidBeforePaise != null, today2 = dateKeyOf(now);
       if (earlier2) check(validKey(cmd.from) && cmd.from < today2 && cmd.from >= addDays(today2, -366), 'Choose the day it started.');
       else check(validKey(cmd.from) && cmd.from >= today2, 'Choose the first day.');
-      if (earlier2) check(Number.isSafeInteger(cmd.paidBeforePaise) && cmd.paidBeforePaise >= 0 && cmd.paidBeforePaise <= plan2.pricePaise, 'Enter what was paid till now, up to ' + rupees(plan2.pricePaise) + '.');
+      // A discount off its price (owner, 14 December: "that 1900 is discount … if you write paid then, it will look like we received").
+      var disc2 = cmd.discountPaise == null ? 0 : cmd.discountPaise;
+      check(Number.isSafeInteger(disc2) && disc2 >= 0 && disc2 < plan2.pricePaise, 'The discount is less than ' + rupees(plan2.pricePaise) + '.');
+      var net2 = plan2.pricePaise - disc2;
+      if (earlier2) check(Number.isSafeInteger(cmd.paidBeforePaise) && cmd.paidBeforePaise >= 0 && cmd.paidBeforePaise <= net2, 'Enter what was paid till now, up to ' + rupees(net2) + '.');
       // Part paid now (owner, 16 November: "people will pay half amount now and rest later … give option to select full or part").
       var part2 = cmd.partPaise != null;
-      if (part2) check(!earlier2 && Number.isSafeInteger(cmd.partPaise) && cmd.partPaise > 0 && cmd.partPaise < plan2.pricePaise, 'Part payment is more than ₹0 and less than ' + rupees(plan2.pricePaise) + '.');
+      if (part2) check(!earlier2 && Number.isSafeInteger(cmd.partPaise) && cmd.partPaise > 0 && cmd.partPaise < net2, 'Part payment is more than ₹0 and less than ' + rupees(net2) + '.');
       // Monday to Saturday only: no membership hours on a Sunday (owner, 12 November: "we do not give on sundays").
       var days2 = Array.isArray(cmd.days) && cmd.days.length ? cmd.days : [1, 2, 3, 4, 5, 6];
       check(days2.every(function (d) { return Number.isInteger(d) && d >= 0 && d <= 6; }) && new Set(days2).size === days2.length, 'Choose the days.');
@@ -8257,18 +8299,18 @@ var ArenaTurf = (function () {
       // earlier, what is left after what was paid till then, on the account.
       var what2 = courtOf(cmd.court).venue.name + ' membership · ' + plan2.name + ' · ' + COURT_NAMES[cmd.court] + ' · ' + hourText(cmd.startHour) + '–' + hourText(cmd.startHour + cmd.hours);
       var owed2 = earlier2 ? plan2.pricePaise - cmd.paidBeforePaise : plan2.pricePaise, account2 = '', paid2 = {};
-      if ((part2 || earlier2) && owed2 > 0) account2 = memberAccount(state, person2, actor, now, id);
+      if ((part2 || earlier2) && owed2 - disc2 > 0) account2 = memberAccount(state, person2, actor, now, id);
       if (owed2 > 0) {
         var bill2 = ArenaSales.execute(state, { type: 'QUICK_TAB', customer: person2.customer, phone: person2.phone }, actor, now, id + '-bill');
         state.Orders.push({ id: id + '-fee', tabId: bill2.tabId, productId: '', label: what2 + (earlier2 && cmd.paidBeforePaise ? ' · from ' + shortDate(cmd.from) + ' · ' + rupees(cmd.paidBeforePaise) + ' paid before' : ''), category: 'Membership', quantity: 1, unitPricePaise: owed2, totalPaise: owed2, createdMs: now, status: 'active', purchaser: person2.customer, durationMinutes: '', ratesJson: JSON.stringify({ member: id }), reason: 'Membership', revision: 1 });
         paid2 = account2
-          ? ArenaLifecycle.execute(state, { type: 'SETTLE_REVIEW', tabId: bill2.tabId, settlement: 'credit', discountType: 'none', discountValue: 0, amountPaise: part2 ? cmd.partPaise : 0, method: cmd.method || 'cash', payments: part2 ? cmd.payments : undefined, accountId: account2 }, actor, now, id + '-pay')
-          : ArenaLifecycle.execute(state, { type: 'SETTLE_REVIEW', tabId: bill2.tabId, settlement: 'pay', discountType: 'none', discountValue: 0, amountPaise: owed2, method: cmd.method, payments: cmd.payments }, actor, now, id + '-pay');
+          ? ArenaLifecycle.execute(state, { type: 'SETTLE_REVIEW', tabId: bill2.tabId, settlement: 'credit', discountType: disc2 ? 'fixed' : 'none', discountValue: disc2, amountPaise: part2 ? cmd.partPaise : 0, method: cmd.method || 'cash', payments: part2 ? cmd.payments : undefined, accountId: account2 }, actor, now, id + '-pay')
+          : ArenaLifecycle.execute(state, { type: 'SETTLE_REVIEW', tabId: bill2.tabId, settlement: 'pay', discountType: disc2 ? 'fixed' : 'none', discountValue: disc2, amountPaise: earlier2 ? 0 : owed2 - disc2, method: cmd.method || 'cash', payments: earlier2 ? undefined : cmd.payments }, actor, now, id + '-pay');
       }
       state.Settings = state.Settings || [];
-      state.Settings.push({ id: 'member-' + id, value: JSON.stringify({ customer: person2.customer, phone: person2.phone, plan: plan2.id, court: cmd.court, startHour: cmd.startHour, hours: cmd.hours, days: days2, from: cmd.from, until: until2, pricePaise: plan2.pricePaise, paidBeforePaise: earlier2 ? cmd.paidBeforePaise : 0, paidNowPaise: earlier2 ? 0 : part2 ? cmd.partPaise : plan2.pricePaise, accountId: account2, billId: paid2.billId || '', createdMs: now }) });
+      state.Settings.push({ id: 'member-' + id, value: JSON.stringify({ customer: person2.customer, phone: person2.phone, plan: plan2.id, court: cmd.court, startHour: cmd.startHour, hours: cmd.hours, days: days2, from: cmd.from, until: until2, pricePaise: plan2.pricePaise, discountPaise: disc2, paidBeforePaise: earlier2 ? cmd.paidBeforePaise : 0, paidNowPaise: earlier2 ? 0 : part2 ? cmd.partPaise : net2, accountId: account2, billId: paid2.billId || '', createdMs: now }) });
       if (typeof ArenaCustomers !== 'undefined') ArenaCustomers.touch(state, person2.customer, person2.phone, now, id + '-customer');
-      var left2 = account2 ? owed2 - (part2 ? cmd.partPaise : 0) : 0;
+      var left2 = account2 ? owed2 - disc2 - (part2 ? cmd.partPaise : 0) : 0;
       return { memberId: id, bookingIds: run2.made, takenIn: takenIn, skipped: run2.skipped, until: until2, billId: paid2.billId || '', receiptNumber: paid2.receiptNumber || '', accountId: account2, leftPaise: left2, message: 'Membership · ' + run2.made.length + ' slots booked to ' + shortDate(until2) + '.' + (takenIn.length ? ' ' + takenIn.length + (takenIn.length === 1 ? ' booking' : ' bookings') + ' already made counted in.' : '') + (left2 ? ' ' + rupees(left2) + ' on ' + person2.customer + '’s account.' : '') };
     }
     if (cmd.type === 'TURF_EARLIER') {
@@ -18654,7 +18696,7 @@ function transferParts(t) {
     const m = membershipsOf(t.accountId).find(x => x.id === memberId);
     if (m) {
       const words = membershipWords(m), paid = Number(m.paidBeforePaise || 0) + (Number(m.paidNowPaise || 0) < Number(m.pricePaise) ? Number(m.paidNowPaise || 0) : 0);
-      return [{ title: words.title, sub: words.sub, paise: t.amountPaise, note: 'Price ' + money(Number(m.pricePaise)) + ' · paid ' + money(paid) + (m.paidBeforePaise ? ' till ' + shortDay(dayKey(Number(m.createdMs))) : ' when it started') + (m.cancelledMs ? ' · cancelled ' + shortDay(dayKey(Number(m.cancelledMs))) : '') }];
+      return [{ title: words.title, sub: words.sub, paise: t.amountPaise, note: 'Price ' + money(Number(m.pricePaise)) + (Number(m.discountPaise) ? ' · discount ' + money(Number(m.discountPaise)) : '') + ' · paid ' + money(paid) + (m.paidBeforePaise ? ' till ' + shortDay(dayKey(Number(m.createdMs))) : ' when it started') + (m.cancelledMs ? ' · cancelled ' + shortDay(dayKey(Number(m.cancelledMs))) : '') }];
     }
   }
   const bookings = tabId ? (state.TurfBookings || []).filter(b => b.tabId === tabId).sort((x, y) => x.court.localeCompare(y.court)) : [];
@@ -20475,6 +20517,7 @@ function turfDetailSheet(id) {
         ...(split && !status.locked ? [['One payer', () => runCommand({ type: 'TURF_SPLIT', id: b.id, revision: b.revision, on: false }, back), false, 'user']] : []),
         ...(!ended && !turfHeld(b) && status.state === 'open' && !turfHasCharges(b) ? [['Hold (Pay)', () => turfHoldSheet(b), false, 'clock'], ['Hold', () => runCommand({ type: 'TURF_HOLD', id: b.id, revision: b.revision, maybe: true }, back), false, 'clock']] : []),
         ...(turfCancellable(b) || turfNoShowable(b) ? [['Cancel booking', () => turfCancelSheet(b, () => turfDetailSheet(b.id)), true, 'close']] : []),
+        ...(ArenaTurf.memberOf(b) && memberPaidHere(ArenaTurf.memberOf(b)) > 0 ? [['Discount, not paid', () => turfMemberDiscountSheet(ArenaTurf.memberOf(b), () => turfDetailSheet(b.id)), false, 'percent']] : []),
         ...(ArenaTurf.memberOf(b) && ArenaTurf.memberRow(state, ArenaTurf.memberOf(b)) && !ArenaTurf.memberRow(state, ArenaTurf.memberOf(b)).cancelledMs ? [['Cancel membership', () => turfMemberCancelSheet(ArenaTurf.memberOf(b), () => turfDetailSheet(b.id)), true, 'close']] : [])
       ];
       // The booking said once, in one box: its time and state, its day, court and sport, its price (owner, 10 November: "you can
@@ -21361,6 +21404,38 @@ function turfBulkSheet() {
 }
 // Cancel: a reason if there is one, then confirm. A customer who had their confirmation is told on WhatsApp straight
 // away; one who never had it is not. Closed without cancelling, it goes back to where it was opened from.
+// What was taken at the counter for a membership still standing, not taken back; 0 for one cancelled.
+function memberPaidHere(memberId) {
+  const m = ArenaTurf.memberRow(state, memberId), bill = m && !m.cancelledMs && m.billId ? (state.Bills || []).find(x => x.id === m.billId) : null;
+  if (!bill) return 0;
+  const reversed = new Set((state.Corrections || []).filter(c => c.kind === 'payment_reversal').map(c => c.targetId));
+  return (state.Payments || []).filter(p => p.billId === bill.id && p.amountPaise > 0 && !reversed.has(p.id)).reduce((n, p) => n + p.amountPaise, 0);
+}
+// What was entered as paid for a membership was a discount (owner, 14 December: "that 1900 is discount … if you write paid then, it
+// will look like we received right"): of it, how much was a discount; the rest stays paid, what is on the account stays as it was.
+function turfMemberDiscountSheet(memberId, back) {
+  const m = ArenaTurf.memberRow(state, memberId), paid = memberPaidHere(memberId);
+  let box;
+  openSheet({
+    title: 'Discount, not paid',
+    sub: m.customer,
+    icon: 'percent',
+    tone: 'jade',
+    onClose: back,
+    build(ui) {
+      box = box || h('input', { type: 'number', min: '1', step: '1', inputmode: 'decimal', value: String(paid / 100), 'aria-label': 'Discount', data: { field: 'member-discount' }, oninput: () => ui.redraw() });
+      const d = toPaise(box.value || 0), ok = d > 0 && d <= paid;
+      ui.body.append(h('p', { text: money(paid) + ' is entered as paid for ' + membershipWords(m).title + '.' }), field('Of it, discount (₹)', box),
+        h('p', { class: 'small muted', data: { field: 'member-discount-left' }, text: ok ? money(d) + ' discount · ' + (paid - d ? money(paid - d) + ' paid' : 'nothing received') : 'Enter up to ' + money(paid) + '.' }));
+      ui.primary('Save discount', !ok);
+    },
+    command: () => ({ type: 'TURF_MEMBER_DISCOUNT', memberId, discountPaise: toPaise(box.value || 0) }),
+    then(result) {
+      closeSheet();
+      return { text: result.message };
+    }
+  });
+}
 // A membership cancelled (owner, 14 December: "just cancel the membership and remove that 6-7pm ka slot and money"): its hours still
 // to come freed (one another membership of the member's has none for that day kept for it), and its money removed, nothing to choose.
 function turfMemberCancelSheet(memberId, back) {
@@ -21369,8 +21444,7 @@ function turfMemberCancelSheet(memberId, back) {
   const ahead = (state.TurfBookings || []).filter(x => x.status === 'booked' && ArenaTurf.memberOf(x) === memberId && startMs(x) > nowMs());
   const homed = ahead.filter(x => ArenaTurf.memberHome(state, memberId, x)), freed = ahead.length - homed.length;
   const bill = m.billId ? (state.Bills || []).find(x => x.id === m.billId) : null;
-  const reversed = new Set((state.Corrections || []).filter(c => c.kind === 'payment_reversal').map(c => c.targetId));
-  const paidHere = bill ? (state.Payments || []).filter(p => p.billId === bill.id && p.amountPaise > 0 && !reversed.has(p.id)).reduce((n, p) => n + p.amountPaise, 0) : 0;
+  const paidHere = memberPaidHere(memberId);
   const onAccount = bill && (state.CreditTransfers || []).some(t => t.billId === bill.id) ? bill.totalPaise - bill.paidPaise : 0;
   let reason;
   openSheet({
@@ -22040,7 +22114,7 @@ function turfMemberSheet(pre = {}) {
   let who, plan = pre.plan || plans[0].id, court = pre.court || courtsHere()[0], start = pre.startHour != null ? pre.startHour : Math.min(Math.max(18, venue.open), venue.close - 1), hours = 1, from = pre.from || today, days = new Set([1, 2, 3, 4, 5, 6]), date;
   // Full or part paid now (owner, 16 November: "give option to select full or part, if part payment then how much"); started before
   // today, what was paid till then. The rest goes on the member's account, under Memberships & academies.
-  let part = false, partBox, beforeBox;
+  let part = false, partBox, beforeBox, discountBox;
   const priceOf = id => { const saved = settingValue('memberPrice-' + venue.key + '-' + id, 0); return saved || plans.find(p => p.id === id).pricePaise; };
   openSheet({
     title: venue.name + ' membership',
@@ -22051,6 +22125,8 @@ function turfMemberSheet(pre = {}) {
       who = who || customerFields(pre.customer || '', pre.phone || '', false);
       date = date || h('input', { type: 'date', value: from, min: yearBack, 'aria-label': 'First day', data: { field: 'member-from' }, onchange: () => { if (date.value) { from = date.value; ui.redraw(); } } });
       partBox = partBox || h('input', { type: 'number', min: '1', step: '1', inputmode: 'decimal', value: '', 'aria-label': 'Paying now', data: { field: 'member-part' }, oninput: () => ui.redraw() });
+      // A discount off the price (owner, 14 December: "that 1900 is discount … if you write paid then, it will look like we received").
+      discountBox = discountBox || h('input', { type: 'number', min: '0', step: '1', inputmode: 'decimal', value: '', 'aria-label': 'Discount', data: { field: 'member-discount' }, oninput: () => ui.redraw() });
       beforeBox = beforeBox || h('input', { type: 'number', min: '0', step: '1', inputmode: 'decimal', value: pre.paidBeforePaise != null ? String(pre.paidBeforePaise / 100) : '', 'aria-label': 'Paid till now', data: { field: 'member-before' }, oninput: () => ui.redraw() });
       const earlier = from < today;
       const p = plans.find(x => x.id === plan), until = ArenaTurf.untilOf(from, p.months);
@@ -22067,7 +22143,7 @@ function turfMemberSheet(pre = {}) {
         h('div', 'field', h('span', { text: 'For' }), chips([1, 2].filter(n => start + n <= venue.close).map(n => [n, n === 1 ? '1 hour' : n + ' hours']), v => v === hours, v => { hours = v; }, 'member-hours')),
         h('div', 'foot-row', field('From', date), h('div', 'field', h('span', { text: 'Until' }), h('b', { class: 'member-until', text: turfDayName(until) }))),
         h('div', 'field', h('span', { text: 'Days' }), chips(['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'].map((d, i) => [i + 1, d]), v => days.has(v), v => { if (days.has(v) && days.size > 1) days.delete(v); else days.add(v); }, 'member-days')));
-      const price = priceOf(plan), done = result => {
+      const listPrice = priceOf(plan), discount = Math.max(0, Math.min(toPaise(discountBox.value || 0), listPrice - 100)), price = listPrice - discount, done = result => {
         closeSheet();
         const skipped = result.skipped && result.skipped.length ? ' Already taken, left out: ' + result.skipped.length + '.' : '';
         return { text: result.message + (result.receiptNumber ? ' Paid · ' + result.receiptNumber + '.' : '') + skipped };
@@ -22080,7 +22156,8 @@ function turfMemberSheet(pre = {}) {
         if (digits && digits.length < 10) { sheetStatus('error', 'Enter a 10-digit mobile number, or leave it empty.'); return false; }
         return true;
       };
-      const base = () => ({ type: 'TURF_MEMBER', plan, court, startHour: start, hours, from, days: [...days].sort(), customer: who.name.value.trim(), phone: who.phone.value.trim() });
+      const base = () => ({ type: 'TURF_MEMBER', plan, court, startHour: start, hours, from, days: [...days].sort(), customer: who.name.value.trim(), phone: who.phone.value.trim(), discountPaise: discount || undefined });
+      ui.body.append(field('Discount (₹)', discountBox));
       if (earlier) {
         // Started before today: what was paid till then is not money taken now; the rest is on the member's account.
         const before = Math.min(toPaise(beforeBox.value || 0), price), left = price - before;
@@ -22089,6 +22166,7 @@ function turfMemberSheet(pre = {}) {
         return;
       }
       ui.body.append(h('div', 'field', h('span', { text: 'Payment' }), chips([[false, 'Full · ' + money(price)], [true, 'Part']], v => v === part, v => { part = v; }, 'member-payment')));
+      if (discount) ui.body.append(h('p', { class: 'small muted', data: { field: 'member-net' }, text: money(listPrice) + ' less ' + money(discount) + ' discount' }));
       const now = part ? toPaise(partBox.value || 0) : price, partOk = !part || (now > 0 && now < price);
       if (part) ui.body.append(field('Paying now (₹)', partBox), h('p', { class: 'small muted', data: { field: 'member-left' }, text: partOk ? money(price - now) + ' left · on ' + (who.name.value.trim() ? who.name.value.trim() + '’s account' : 'their account') + ' under Memberships & academies' : 'Enter less than ' + money(price) + '.' }));
       // Paid the one way money is taken on the courts (master, 23 October): Cash, UPI (Scanner / CA), or Cash + UPI.
@@ -22842,7 +22920,7 @@ function watchArrivals() {
 // A release while this page is open (owner, 1 November: a counter screen open since before 29 October ran the old app, its
 // saves stuck behind one another until it was refreshed): the page reloads itself into the new one, once nothing is waiting
 // to be saved and no sheet is open, and once for each release (a page and a server released a minute apart never loop).
-const APP_BUILD = "01eaf9c8489b";
+const APP_BUILD = "4b74177321b3";
 let reloadFetching = false, reloadAskedAt = 0;
 // A system added to the branch (Branch.gs units) joins the floor once (owner, 11 November: PS5 9). Sent only to a server of this
 // page's own build, so a page published a few minutes before its server never asks for what that server cannot do yet.
