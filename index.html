@@ -7312,7 +7312,7 @@ var ArenaReports = (function () {
    their own items, settled through the usual checkout. Every amount is an ordinary order on an ordinary tab. */
 var ArenaTurf = (function () {
   'use strict';
-  var types = ['TURF_MEMBER', 'TURF_HALF', 'TURF_LINK', 'TURF_RENT', 'TURF_EXTEND', 'TURF_ITEMS_PAY', 'TURF_BOOK', 'TURF_CHANGE', 'TURF_CANCEL', 'TURF_SENT', 'TURF_ITEMS', 'TURF_CHECKOUT', 'TURF_SPLIT', 'TURF_DISCOUNT', 'TURF_PLAYER', 'TURF_MOVE', 'TURF_RATES', 'RATE_EXTRAS', 'TURF_POOL', 'TURF_PAY_ALL', 'TURF_CARRY', 'TURF_CREDIT_ALL', 'TURF_TAKE', 'TURF_FESTIVAL', 'TURF_PENDING', 'TURF_ACADEMY', 'TURF_UNLINK', 'TURF_ACCOUNT_DUE', 'TURF_ADVANCE', 'TURF_HOLD', 'TURF_CONFIRM', 'TURF_SEPARATE', 'TURF_SERIES_EXTEND', 'TURF_ACADEMY_SENT', 'TURF_PENDING_DUE', 'TURF_SWITCH', 'TURF_SPOT', 'PENDING_MOVE', 'PENDING_ADD_ITEMS', 'CARRY_UNDO', 'CARRY_PAY', 'PENDING_PART_PAY', 'PENDING_PART_CREDIT', 'TURF_EARLIER', 'TURF_COACHING', 'CARRY_SPLIT', 'PENDING_SEND', 'CARRY_SEND', 'GROUP_LINKS', 'GROUP_SENT'];
+  var types = ['TURF_MEMBER', 'TURF_MEMBER_TAKE', 'TURF_HALF', 'TURF_LINK', 'TURF_RENT', 'TURF_EXTEND', 'TURF_ITEMS_PAY', 'TURF_BOOK', 'TURF_CHANGE', 'TURF_CANCEL', 'TURF_SENT', 'TURF_ITEMS', 'TURF_CHECKOUT', 'TURF_SPLIT', 'TURF_DISCOUNT', 'TURF_PLAYER', 'TURF_MOVE', 'TURF_RATES', 'RATE_EXTRAS', 'TURF_POOL', 'TURF_PAY_ALL', 'TURF_CARRY', 'TURF_CREDIT_ALL', 'TURF_TAKE', 'TURF_FESTIVAL', 'TURF_PENDING', 'TURF_ACADEMY', 'TURF_UNLINK', 'TURF_ACCOUNT_DUE', 'TURF_ADVANCE', 'TURF_HOLD', 'TURF_CONFIRM', 'TURF_SEPARATE', 'TURF_SERIES_EXTEND', 'TURF_ACADEMY_SENT', 'TURF_PENDING_DUE', 'TURF_SWITCH', 'TURF_SPOT', 'PENDING_MOVE', 'PENDING_ADD_ITEMS', 'CARRY_UNDO', 'CARRY_PAY', 'PENDING_PART_PAY', 'PENDING_PART_CREDIT', 'TURF_EARLIER', 'TURF_COACHING', 'CARRY_SPLIT', 'PENDING_SEND', 'CARRY_SEND', 'GROUP_LINKS', 'GROUP_SENT'];
   // Items bought for Team A, Team B or everyone are kept once, as bought, and each player's part is one line on their bill.
   var SHARED = 'Shared items', GROUPS = ['A', 'B', 'all'];
   // Every court of every venue comes from the branch's settings (Branch.gs), switched-off ones included, so old bookings and
@@ -7363,6 +7363,31 @@ var ArenaTurf = (function () {
     return accountId;
   }
   function memberOf(booking) { var m = /^member:([^ ]+)/.exec(String(booking.reason || '')); return m ? m[1] : ''; }
+  // A membership as saved (Settings member-<id>), or null.
+  function memberRow(state, memberId) {
+    var r = (state.Settings || []).find(function (x) { return x.id === 'member-' + memberId; });
+    try { return r ? JSON.parse(r.value) : null; } catch (e) { return null; }
+  }
+  // A booking the member already has, which the membership can count in (owner, 14 December: "he played 7-8am and then just now
+  // he said he needs membership and include todays as well"): theirs (the same mobile, or the same name without one), on a court of
+  // the membership's venue, on a day of its period, no longer than its hours, one payer alone on its bill, nothing paid or bought.
+  function memberCanTake(state, booking, m) {
+    var digits = function (s) { return String(s || '').replace(/\D/g, '').slice(-10); };
+    var name = function (s) { return String(s || '').trim().toLowerCase(); };
+    var a = courtOf(booking.court), b = m ? courtOf(m.court) : null;
+    if (!m || !a || !b || a.venue.key !== b.venue.key) return false;
+    var theirs = digits(m.phone) ? digits(booking.phone) === digits(m.phone) : name(booking.customer) === name(m.customer);
+    return theirs && booking.status === 'booked' && !memberOf(booking) && booking.dateKey >= m.from && booking.dateKey <= m.until && Number(booking.hours) <= Number(m.hours) &&
+      booking.split !== 'yes' && !linked(state, booking).length && !locked(state, booking) && !moneyMoved(state, booking) && !accountOf(state, booking.id);
+  }
+  // Counted in: its court fee off and its bill, which had nothing else, closed; a membership hour like the others, free and confirmed.
+  function takeIntoMember(state, booking, memberId, m, now) {
+    turfLines(state, booking.id).forEach(function (o) { voidLine(o, 'Counted in the membership'); });
+    var t = tabOf(state, booking.tabId);
+    if (t && t.status === 'open') t.status = 'void';
+    booking.tabId = ''; booking.ratePaise = 0; booking.discountPaise = 0; booking.reason = 'member:' + memberId; booking.confirmSent = 'yes';
+    booking.customer = m.customer || booking.customer; booking.updatedMs = now; booking.revision = booking.revision + 1;
+  }
   function hoursOf(court) { var c = courtOf(court); return c ? { open: c.venue.open, close: c.venue.close } : { open: OPEN_HOUR, close: CLOSE_HOUR }; }
   function hoursWords(court) { var h = hoursOf(court); return 'Choose hours between ' + hourText(h.open) + ' and ' + hourText(h.close) + '.'; }
   // Two parts of a court that cannot be booked together: the same one, or the whole court and one of its halves.
@@ -8097,6 +8122,14 @@ var ArenaTurf = (function () {
       var run2 = bookPlan(state, plan2, from2, horizon, now, id, String(cmd.seriesId));
       return { seriesId: cmd.seriesId, bookingIds: run2.made, skipped: run2.skipped, noop: !run2.made.length, message: run2.made.length + ' more weeks booked.' };
     }
+    if (cmd.type === 'TURF_MEMBER_TAKE') {
+      // A booking of the member's, made before or after the membership, counted in it (owner, 14 December).
+      var taken = find(state, cmd.id, cmd.revision), m3 = memberRow(state, cmd.memberId);
+      check(!!m3, 'That membership is no longer there.');
+      check(memberCanTake(state, taken, m3), 'This booking cannot be counted in the membership: it must be the member’s own, in its dates and hours, with nothing paid or bought on it.');
+      takeIntoMember(state, taken, cmd.memberId, m3, now);
+      return { bookingId: taken.id, message: 'Counted in ' + m3.customer + '’s membership.' };
+    }
     if (cmd.type === 'TURF_MEMBER') {
       // A membership (owner, 22 October): the court and hours chosen, on the chosen days of the week, for the period; paid now
       // (Cash, UPI or CA), on its own bill; every slot of it booked at once, at no charge, marked member:<id>. An hour already taken
@@ -8128,6 +8161,16 @@ var ArenaTurf = (function () {
       var run2 = bookPlan(state, { customer: person2.customer, phone: person2.phone, sport: person2.sport, academyId: '', onHold: '', days: days2.map(function (d) { return { weekday: d, courts: [cmd.court], startHour: cmd.startHour, hours: cmd.hours }; }) }, earlier2 ? today2 : cmd.from, until2, now, id, '');
       check(run2.made.length > 0, 'Every chosen hour is already taken.');
       run2.made.forEach(function (bid) { var b = row(state.TurfBookings, bid); b.ratePaise = 0; b.reason = 'member:' + id; b.confirmSent = 'yes'; });
+      // On a day it could not book (taken, or already over), the member's own booking at the same hour on any court of the venue is
+      // counted in (owner, 14 December: Rawhan played 7-8am on Court 2, then took the membership from that day).
+      var bookedDays = {}, takenIn = [], m2 = { customer: person2.customer, phone: person2.phone, court: cmd.court, from: cmd.from, until: until2, hours: cmd.hours };
+      run2.made.forEach(function (bid) { bookedDays[row(state.TurfBookings, bid).dateKey] = true; });
+      (state.TurfBookings || []).slice().sort(function (x, y) { return x.createdMs - y.createdMs; }).forEach(function (b) {
+        if (bookedDays[b.dateKey] || Number(b.startHour) !== cmd.startHour || days2.indexOf(new Date(b.dateKey + 'T00:00:00Z').getUTCDay()) < 0 || !memberCanTake(state, b, m2)) return;
+        takeIntoMember(state, b, id, m2, now);
+        bookedDays[b.dateKey] = true;
+        takenIn.push(b.id);
+      });
       // The payment: one bill for the membership. Paid in full now; or part now and the rest on the member's account; or, started
       // earlier, what is left after what was paid till then, on the account.
       var what2 = courtOf(cmd.court).venue.name + ' membership · ' + plan2.name + ' · ' + COURT_NAMES[cmd.court] + ' · ' + hourText(cmd.startHour) + '–' + hourText(cmd.startHour + cmd.hours);
@@ -8144,7 +8187,7 @@ var ArenaTurf = (function () {
       state.Settings.push({ id: 'member-' + id, value: JSON.stringify({ customer: person2.customer, phone: person2.phone, plan: plan2.id, court: cmd.court, startHour: cmd.startHour, hours: cmd.hours, days: days2, from: cmd.from, until: until2, pricePaise: plan2.pricePaise, paidBeforePaise: earlier2 ? cmd.paidBeforePaise : 0, paidNowPaise: earlier2 ? 0 : part2 ? cmd.partPaise : plan2.pricePaise, accountId: account2, billId: paid2.billId || '', createdMs: now }) });
       if (typeof ArenaCustomers !== 'undefined') ArenaCustomers.touch(state, person2.customer, person2.phone, now, id + '-customer');
       var left2 = account2 ? owed2 - (part2 ? cmd.partPaise : 0) : 0;
-      return { memberId: id, bookingIds: run2.made, skipped: run2.skipped, until: until2, billId: paid2.billId || '', receiptNumber: paid2.receiptNumber || '', accountId: account2, leftPaise: left2, message: 'Membership · ' + run2.made.length + ' slots booked to ' + shortDate(until2) + '.' + (left2 ? ' ' + rupees(left2) + ' on ' + person2.customer + '’s account.' : '') };
+      return { memberId: id, bookingIds: run2.made, takenIn: takenIn, skipped: run2.skipped, until: until2, billId: paid2.billId || '', receiptNumber: paid2.receiptNumber || '', accountId: account2, leftPaise: left2, message: 'Membership · ' + run2.made.length + ' slots booked to ' + shortDate(until2) + '.' + (takenIn.length ? ' ' + takenIn.length + (takenIn.length === 1 ? ' booking' : ' bookings') + ' already made counted in.' : '') + (left2 ? ' ' + rupees(left2) + ' on ' + person2.customer + '’s account.' : '') };
     }
     if (cmd.type === 'TURF_EARLIER') {
       // Bookings played before they were put in the app (owner, 16 November: Victoria's bookings of 2–15 November from WhatsApp,
@@ -9163,7 +9206,7 @@ var ArenaTurf = (function () {
   }
   return {
     handles: function (type) { return types.indexOf(type) >= 0; }, execute: execute, live: live, pendingFor: pendingFor, setPendingFor: setPendingFor, carryPendingFor: carryPendingFor, coachingTab: coachingTab, livePlayers: livePlayers, settlement: settlement, range: range, day: day, importRows: importRows, exportRows: exportRows,
-    memberOf: memberOf, memberPlan: memberPlan, carryBack: carryBack, accountOf: accountOf, untilOf: untilOf, clash: clash, meet: meet, rentalOf: rentalOf, hoursOf: hoursOf, courtOf: courtOf, linked: linked, holdOf: holdOf, maybeOf: maybeOf, dateKeyOf: dateKeyOf, feeOf: feeOf, rateFor: rateFor, locked: locked, meta: meta, COURTS: COURTS, SPORTS: SPORTS, OPEN_HOUR: OPEN_HOUR, CLOSE_HOUR: CLOSE_HOUR
+    memberOf: memberOf, memberPlan: memberPlan, memberRow: memberRow, memberCanTake: memberCanTake, carryBack: carryBack, accountOf: accountOf, untilOf: untilOf, clash: clash, meet: meet, rentalOf: rentalOf, hoursOf: hoursOf, courtOf: courtOf, linked: linked, holdOf: holdOf, maybeOf: maybeOf, dateKeyOf: dateKeyOf, feeOf: feeOf, rateFor: rateFor, locked: locked, meta: meta, COURTS: COURTS, SPORTS: SPORTS, OPEN_HOUR: OPEN_HOUR, CLOSE_HOUR: CLOSE_HOUR
   };
 })();
 
@@ -20334,8 +20377,13 @@ function turfDetailSheet(id) {
       // Slots of the same customer that day paid apart, which can go back on one bill (Manipal, 22 October).
       // An older day's list is only on the screen while that day is shown (a save elsewhere starts it again): none, nothing to join.
       const joinable = (turfBookingsOn(b.dateKey) || []).filter(x => x.id !== b.id && x.status === 'booked' && x.phone === b.phone && x.split !== 'yes' && !(b.tabId && x.tabId === b.tabId) && turfStatusOf(x.id).state === 'open' && !turfStatusOf(x.id).locked && !turfHoldOf(x) && !turfAccountOf(x.id));
+      // The member's memberships this booking can be counted in (owner, 14 December: Rawhan played 7-8am, then took a membership
+      // that was to include that day).
+      const memberships = ArenaTurf.memberOf(b) ? [] : (state.Settings || []).filter(r => String(r.id).startsWith('member-')).map(r => ({ id: r.id.slice(7), m: ArenaTurf.memberRow(state, r.id.slice(7)) })).filter(x => ArenaTurf.memberCanTake(state, b, x.m));
+      const countIn = memberships.map(x => ['Count in membership' + (memberships.length > 1 ? ' · ' + hourSpan(Number(x.m.startHour), Number(x.m.startHour) + Number(x.m.hours)) : ''), () => runCommand({ type: 'TURF_MEMBER_TAKE', id: b.id, revision: b.revision, memberId: x.id }, back), false, 'users']);
       const actions = [
         ...(!ended && !status.locked ? [['Change booking', () => turfBookingSheet(b), false, 'pencil']] : []),
+        ...countIn,
         ...(!together.length && joinable.length && !split && !status.locked && status.state === 'open' && !turfHoldOf(b) && !turfAccountOf(b.id) ? [['Pay with ' + joinable.map(x => courtLabel(x.court) + ' ' + hourLabel(Number(x.startHour))).join(', '), () => runCommand({ type: 'TURF_LINK', id: b.id, revision: b.revision, ids: joinable.map(x => x.id) }, () => {
           turfDetailSheet(b.id);
           return { text: 'Paid together: ' + (joinable.length + 1) + ' slots on one bill.' };
@@ -22677,7 +22725,7 @@ function watchArrivals() {
 // A release while this page is open (owner, 1 November: a counter screen open since before 29 October ran the old app, its
 // saves stuck behind one another until it was refreshed): the page reloads itself into the new one, once nothing is waiting
 // to be saved and no sheet is open, and once for each release (a page and a server released a minute apart never loop).
-const APP_BUILD = "7bc1b4bed54d";
+const APP_BUILD = "a0e073b6b213";
 let reloadFetching = false, reloadAskedAt = 0;
 // A system added to the branch (Branch.gs units) joins the floor once (owner, 11 November: PS5 9). Sent only to a server of this
 // page's own build, so a page published a few minutes before its server never asks for what that server cannot do yet.
