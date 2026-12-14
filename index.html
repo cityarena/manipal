@@ -17813,8 +17813,8 @@ function dayStatementText(account) {
   const now = nowMs(), from = businessDayFrom(now), due = creditSummary(account.id).outstandingPaise, today = ms => ms >= from;
   let added = 0, paid = 0;
   // What the customer already owed when the account was opened is their opening balance, even when entered today.
-  for (const e of state.CreditEntries.filter(e => e.accountId === account.id && today(e.createdMs) && e.kind !== 'opening')) added += e.amountPaise;
-  for (const t of state.CreditTransfers.filter(t => t.accountId === account.id && today(t.createdMs))) added += t.amountPaise;
+  for (const e of state.CreditEntries.filter(e => e.accountId === account.id && !cancelledMembership().entries.has(e.id) && today(e.createdMs) && e.kind !== 'opening')) added += e.amountPaise;
+  for (const t of state.CreditTransfers.filter(t => t.accountId === account.id && !cancelledMembership().bills.has(t.billId) && today(t.createdMs))) added += t.amountPaise;
   // A payment corrected today is left out together with its reversal; a reversal of an earlier day's payment raises the balance.
   const reversed = new Set(state.Corrections.filter(c => c.kind === 'payment_reversal').map(c => c.targetId));
   for (const r of state.CreditReceipts.filter(r => r.accountId === account.id)) {
@@ -17847,7 +17847,7 @@ function shortHours(b) {
 function academyStatementRows(account, since) {
   const rows = [];
   let added = 0;
-  const transfers = state.CreditTransfers.filter(t => t.accountId === account.id && t.createdMs > since).sort((x, y) => x.createdMs - y.createdMs);
+  const transfers = state.CreditTransfers.filter(t => t.accountId === account.id && !cancelledMembership().bills.has(t.billId) && t.createdMs > since).sort((x, y) => x.createdMs - y.createdMs);
   for (const t of transfers) {
     added += t.amountPaise;
     const detail = state.BillDetails.find(d => d.id === t.billId), tabId = detail ? detail.tabId : '';
@@ -17868,7 +17868,7 @@ function academyStatementRows(account, since) {
     if (!bookings.length && !match) rows.push([when, 'Bill', '', t.amountPaise]);
     else if (t.amountPaise > turf) rows.push([when, 'Items', '', t.amountPaise - turf]);
   }
-  for (const e of state.CreditEntries.filter(e => e.accountId === account.id && e.createdMs > since && e.kind !== 'opening' && e.amountPaise > 0)) {
+  for (const e of state.CreditEntries.filter(e => e.accountId === account.id && !cancelledMembership().entries.has(e.id) && e.createdMs > since && e.kind !== 'opening' && e.amountPaise > 0)) {
     added += e.amountPaise;
     rows.push([shortDay(dayKey(e.createdMs)), e.label || 'Charge', '', e.amountPaise]);
   }
@@ -18034,9 +18034,9 @@ function accountSheet(accountId) {
       // bill or charge stands at the amount that went on credit;
       // every payment is its own line that comes off the total. A payment is never shown as taken off one bill.
       const events = [];
-      for (const e of state.CreditEntries.filter(e => e.accountId === account.id)) events.push({ at: e.createdMs, change: e.amountPaise, title: e.label + (e.reason && e.reason !== e.label ? ' · ' + e.reason : ''), who: e.purchaser && e.purchaser !== account.name ? 'for ' + e.purchaser : '', icon: e.amountPaise < 0 ? 'minus' : 'plusCircle' });
+      for (const e of state.CreditEntries.filter(e => e.accountId === account.id && !cancelledMembership().entries.has(e.id))) events.push({ at: e.createdMs, change: e.amountPaise, title: e.label + (e.reason && e.reason !== e.label ? ' · ' + e.reason : ''), who: e.purchaser && e.purchaser !== account.name ? 'for ' + e.purchaser : '', icon: e.amountPaise < 0 ? 'minus' : 'plusCircle' });
       // A bill row is only its number, the time and the amount: whose it was and what for is inside, one tap away.
-      for (const t of state.CreditTransfers.filter(t => t.accountId === account.id)) events.push({ at: t.createdMs, change: t.amountPaise, billId: t.billId, title: coachingAccount(account.id) ? transferParts(t).map(p => p.title).join(', ') : 'Bill ' + (numberOf(t.billId) || ''), sub: coachingAccount(account.id) ? transferParts(t).map(p => p.sub).join(', ') : '' });
+      for (const t of state.CreditTransfers.filter(t => t.accountId === account.id && !cancelledMembership().bills.has(t.billId))) events.push({ at: t.createdMs, change: t.amountPaise, billId: t.billId, title: coachingAccount(account.id) ? transferParts(t).map(p => p.title).join(', ') : 'Bill ' + (numberOf(t.billId) || ''), sub: coachingAccount(account.id) ? transferParts(t).map(p => p.sub).join(', ') : '' });
       for (const r of state.CreditReceipts.filter(r => r.accountId === account.id)) {
         const p = state.Payments.find(p => p.id === r.id);
         if (!p) continue;
@@ -18676,6 +18676,24 @@ let creditTab = 'credit', creditKind = 'academies';
 const openBreakdowns = new Set();
 // An academy's account or a member's: listed under Memberships & academies, never with ordinary credit.
 const coachingAccount = id => turfAcademies().some(a => a.accountId === id) || (state.Settings || []).some(r => r.id === 'accountKind-' + id && r.value === 'membership');
+// A membership cancelled before anything was paid on its account (owner, 14 December: "what the fuck is this", the cancelled 6pm
+// membership listed at ₹9,600 with Membership cancelled −₹9,600 against it): its bill and the line that took it off, which come to
+// nothing, are left out wherever the account is listed; the membership's own record keeps them.
+function cancelledMembership() {
+  const bills = new Set(), entries = new Set();
+  for (const r of state.Settings || []) {
+    if (!String(r.id).startsWith('member-')) continue;
+    let m = null;
+    try { m = JSON.parse(r.value); } catch (e) { m = null; }
+    if (!m || !m.cancelledMs || !m.billId) continue;
+    const moved = (state.CreditTransfers || []).find(t => t.billId === m.billId);
+    const off = moved ? (state.CreditAllocations || []).filter(a => a.kind === 'bill' && a.targetId === m.billId).map(a => (state.CreditEntries || []).find(e => e.id === a.receiptId && e.label === 'Membership cancelled')).find(Boolean) : null;
+    if (!off || off.amountPaise !== -moved.amountPaise) continue;
+    bills.add(m.billId);
+    entries.add(off.id);
+  }
+  return { bills, entries };
+}
 // The memberships on an account, as kept when they were made.
 function membershipsOf(accountId) {
   return (state.Settings || []).filter(r => String(r.id).startsWith('member-')).map(r => { try { return Object.assign({ id: String(r.id).slice(7) }, JSON.parse(r.value)); } catch (e) { return null; } }).filter(m => m && m.accountId === accountId);
@@ -18696,7 +18714,7 @@ function transferParts(t) {
     const m = membershipsOf(t.accountId).find(x => x.id === memberId);
     if (m) {
       const words = membershipWords(m), paid = Number(m.paidBeforePaise || 0) + (Number(m.paidNowPaise || 0) < Number(m.pricePaise) ? Number(m.paidNowPaise || 0) : 0);
-      return [{ title: words.title, sub: words.sub, paise: t.amountPaise, note: 'Price ' + money(Number(m.pricePaise)) + (Number(m.discountPaise) ? ' · discount ' + money(Number(m.discountPaise)) : '') + ' · paid ' + money(paid) + (m.paidBeforePaise ? ' till ' + shortDay(dayKey(Number(m.createdMs))) : ' when it started') + (m.cancelledMs ? ' · cancelled ' + shortDay(dayKey(Number(m.cancelledMs))) : '') }];
+      return [{ title: words.title, sub: words.sub, paise: t.amountPaise, note: 'Price ' + money(Number(m.pricePaise)) + (Number(m.discountPaise) ? ' · discount ' + money(Number(m.discountPaise)) : '') + (paid ? ' · paid ' + money(paid) + (m.paidBeforePaise ? ' till ' + shortDay(dayKey(Number(m.createdMs))) : ' when it started') : '') + (m.cancelledMs ? ' · cancelled ' + shortDay(dayKey(Number(m.cancelledMs))) : '') }];
     }
   }
   const bookings = tabId ? (state.TurfBookings || []).filter(b => b.tabId === tabId).sort((x, y) => x.court.localeCompare(y.court)) : [];
@@ -18709,8 +18727,8 @@ function transferParts(t) {
 // What an account owes for, since it last stood at nothing: each booking, membership or bill, and each payment after it.
 function owedBreakdown(account) {
   const events = [];
-  for (const t of state.CreditTransfers.filter(t => t.accountId === account.id)) events.push({ at: t.createdMs, change: t.amountPaise, transfer: t });
-  for (const e of state.CreditEntries.filter(e => e.accountId === account.id)) events.push({ at: e.createdMs, change: e.amountPaise, entry: e });
+  for (const t of state.CreditTransfers.filter(t => t.accountId === account.id && !cancelledMembership().bills.has(t.billId))) events.push({ at: t.createdMs, change: t.amountPaise, transfer: t });
+  for (const e of state.CreditEntries.filter(e => e.accountId === account.id && !cancelledMembership().entries.has(e.id))) events.push({ at: e.createdMs, change: e.amountPaise, entry: e });
   for (const r of state.CreditReceipts.filter(r => r.accountId === account.id)) { const p = state.Payments.find(x => x.id === r.id); if (p) events.push({ at: p.createdMs, change: -p.amountPaise, payment: p }); }
   events.sort((a, b) => a.at - b.at);
   let running = 0, from = 0;
@@ -22920,7 +22938,7 @@ function watchArrivals() {
 // A release while this page is open (owner, 1 November: a counter screen open since before 29 October ran the old app, its
 // saves stuck behind one another until it was refreshed): the page reloads itself into the new one, once nothing is waiting
 // to be saved and no sheet is open, and once for each release (a page and a server released a minute apart never loop).
-const APP_BUILD = "4b74177321b3";
+const APP_BUILD = "0ba9987ee0f5";
 let reloadFetching = false, reloadAskedAt = 0;
 // A system added to the branch (Branch.gs units) joins the floor once (owner, 11 November: PS5 9). Sent only to a server of this
 // page's own build, so a page published a few minutes before its server never asks for what that server cannot do yet.
