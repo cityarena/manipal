@@ -3963,7 +3963,15 @@ var ArenaCore = (function () {
   }
   // A voided bill keeps its rows; the Corrections table says it no longer counts.
   function isVoidedBill(state, billId) {
-    return (state.Corrections || []).some(function (c) { return c.kind === 'bill_void' && c.targetId === billId; });
+    return (state.Corrections || []).some(function (c) { return c.kind === 'bill_void' && c.targetId === billId; }) || cancelledMemberBill(state, billId);
+  }
+  // A cancelled membership's bill is cancelled with it (owner, 14 December: Reconciliation still counted Rawhan's cancelled 6pm
+  // membership as charged and on account): read as voided, so no report or list counts it.
+  function cancelledMemberBill(state, billId) {
+    return !!billId && (state.Settings || []).some(function (r) {
+      if (String(r.id).indexOf('member-') !== 0 || String(r.value).indexOf(billId) < 0) return false;
+      try { var m = JSON.parse(r.value); return m.billId === billId && !!m.cancelledMs; } catch (e) { return false; }
+    });
   }
   // Human references, numbered per branch (Manipal: MP-0001 for bills, MR-0001 for receipts). Counters live in Settings;
   // the link lives in References.
@@ -6257,6 +6265,11 @@ var ArenaReports = (function () {
     (state.Equipment || []).forEach(function (u) { units[u.id] = u.category; });
     (state.BillDetails || []).forEach(function (d) { details[d.id] = d; });
     (state.Corrections || []).forEach(function (c) { if (c.kind === 'bill_void') voided[c.targetId] = c; });
+    // A cancelled membership's bill, cancelled with it (owner, 14 December).
+    (state.Settings || []).forEach(function (r) {
+      if (String(r.id).indexOf('member-') !== 0) return;
+      try { var m = JSON.parse(r.value); if (m.cancelledMs && m.billId) voided[m.billId] = voided[m.billId] || { kind: 'membership_cancel', targetId: m.billId, createdMs: m.cancelledMs }; } catch (e) { /* not a membership */ }
+    });
 
     var out = {
       fromMs: fromMs, toMs: toMs, generatedMs: now,
@@ -6955,6 +6968,9 @@ var ArenaReports = (function () {
           placeOf(at).bookings++;
           placeOf(at).hours += ArenaCore.countedHours(bk);
         });
+        // A membership's discount is the membership's (owner, 14 December: Rawhan's ₹1,900 off his membership read under Badminton, as
+        // ₹2,400 for one ₹500 booking).
+        if (off > 0 && sideName === 'courts' && (ordersBy[d.tabId] || []).some(function (o) { return o.status === 'active' && o.category === 'Membership'; })) home = 'Memberships';
         if (off > 0) {
           if (home) placeOf(home).discountPaise += off;
           e.discountPaise += off;
@@ -22938,7 +22954,7 @@ function watchArrivals() {
 // A release while this page is open (owner, 1 November: a counter screen open since before 29 October ran the old app, its
 // saves stuck behind one another until it was refreshed): the page reloads itself into the new one, once nothing is waiting
 // to be saved and no sheet is open, and once for each release (a page and a server released a minute apart never loop).
-const APP_BUILD = "0ba9987ee0f5";
+const APP_BUILD = "0b3a28b2cf04";
 let reloadFetching = false, reloadAskedAt = 0;
 // A system added to the branch (Branch.gs units) joins the floor once (owner, 11 November: PS5 9). Sent only to a server of this
 // page's own build, so a page published a few minutes before its server never asks for what that server cannot do yet.
