@@ -8540,10 +8540,13 @@ var ArenaTurf = (function () {
       var moved = changed.dateKey !== booking.dateKey || changed.startHour !== Number(booking.startHour) || changed.hours !== Number(booking.hours) || cmd.court !== booking.court;
       check(!moved || !locked(state, booking), 'This booking is already settled or moved, so its time and court cannot change.');
       // A new time, court or date needs a fresh confirmation.
-      if (moved && !heldOf(booking)) booking.confirmSent = '';
+      // A membership hour stays the member's, already confirmed and paid with the membership, on any court or hour (owner, 14 December:
+      // Rawhan's hour moved to Court 2 showed as an ordinary booking to be paid).
+      var memberHour = !!memberOf(booking);
+      if (moved && !heldOf(booking) && !memberHour) booking.confirmSent = '';
       // An academy's slot keeps its coaching rate on another court.
       var coached = accountOf(state, booking.id), club3 = coached ? academies(state).find(function (a) { return a.accountId === coached.accountId; }) : null;
-      if (cmd.court !== booking.court) booking.ratePaise = club3 ? coachRate(state, club3, cmd.court) : rateFor(state, cmd.court);
+      if (cmd.court !== booking.court && !memberHour) booking.ratePaise = club3 ? coachRate(state, club3, cmd.court) : rateFor(state, cmd.court);
       booking.dateKey = changed.dateKey; booking.startHour = changed.startHour; booking.hours = changed.hours; booking.court = cmd.court;
       booking.customer = details.customer; booking.phone = details.phone; booking.sport = details.sport;
       booking.updatedMs = now; booking.revision = booking.revision + 1;
@@ -22674,7 +22677,7 @@ function watchArrivals() {
 // A release while this page is open (owner, 1 November: a counter screen open since before 29 October ran the old app, its
 // saves stuck behind one another until it was refreshed): the page reloads itself into the new one, once nothing is waiting
 // to be saved and no sheet is open, and once for each release (a page and a server released a minute apart never loop).
-const APP_BUILD = "65b766e44f50";
+const APP_BUILD = "7bc1b4bed54d";
 let reloadFetching = false, reloadAskedAt = 0;
 // A system added to the branch (Branch.gs units) joins the floor once (owner, 11 November: PS5 9). Sent only to a server of this
 // page's own build, so a page published a few minutes before its server never asks for what that server cannot do yet.
