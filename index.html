@@ -13037,12 +13037,25 @@ function flowNotice(kind, text) {
   else notify(kind, text, retry ? { label: 'Check again', run: retrySave } : null);
 }
 let savedText = '';
+// A save confirmed without its data (its answer came by the second road) is looked up before the screen goes on. The button stays busy until
+// then, so a second tap never sends the same thing again as a new save (15 December, 7:15 pm: a payment tapped twice, the second refused;
+// a Quick Sale would have been made twice).
+let lookingAfterSave = false;
+async function lookAfterSave() {
+  lookingAfterSave = true;
+  setBusy(true);
+  try { await refresh(true); }
+  finally {
+    lookingAfterSave = false;
+    setBusy(false);
+  }
+}
 async function afterSave(then, here) {
   const saved = here || flow.last(), text = here ? (here.result && here.result.message) || 'Saved.' : savedText;
   // A booking made here is not announced here; the other screens announce it.
   keepOwnArrivals(saved && saved.result);
   if (here) render();
-  else if (!applySaved(saved && saved.snapshot)) await refresh(true);
+  else if (!applySaved(saved && saved.snapshot)) await lookAfterSave();
   // A follow-up may return { text, action } to say it better than the server's stock message.
   sheetAfterSave = true;
   let said;
@@ -13052,7 +13065,7 @@ async function afterSave(then, here) {
   if (!$('sheet').open && !(said && said.quiet)) notify('success', said && said.text ? said.text : text, said && said.action);
 }
 async function runCommand(command, then) {
-  if (flow.saving()) return;
+  if (flow.saving() || lookingAfterSave) return;
   if (current && current.ack.reservation) command.acknowledge = true;
   if (current && current.ack.time) command.confirmTime = true;
   lastThen = then || null;
@@ -19475,7 +19488,7 @@ function stockLinesSheet(r, period) {
 // ---------- Settings ----------
 async function saveAll(commands, done) {
   for (const command of commands) if (!(await flow.run(command))) return;
-  await refresh(true);
+  await lookAfterSave();
   notify('success', done);
 }
 function passwordSheet() {
@@ -23198,7 +23211,7 @@ function watchArrivals() {
 // A release while this page is open (owner, 1 November: a counter screen open since before 29 October ran the old app, its
 // saves stuck behind one another until it was refreshed): the page reloads itself into the new one, once nothing is waiting
 // to be saved and no sheet is open, and once for each release (a page and a server released a minute apart never loop).
-const APP_BUILD = "9a0ebec3ecb5";
+const APP_BUILD = "cbcf755ddf51";
 let reloadFetching = false, reloadAskedAt = 0;
 // A system added to the branch (Branch.gs units) joins the floor once (owner, 11 November: PS5 9). Sent only to a server of this
 // page's own build, so a page published a few minutes before its server never asks for what that server cannot do yet.
