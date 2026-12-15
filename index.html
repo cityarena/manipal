@@ -4069,8 +4069,11 @@ var ArenaCore = (function () {
   // about spot booking, not all … once a spot booking is started, bills are either 30 minutes charge or an hour like nothing in
   // between and it keeps continuing like that"): a spot booking's minutes in half hours, 5 minutes over not counted — 20 or 30
   // minutes is half an hour, 55 minutes or 1 hour 5 minutes an hour, 1 hour 20 an hour and a half. Every other booking as booked.
+  // A spot booking stays one when its other half is cancelled (its reason then goes on after 'spot'; found 15 December: it became an hour
+  // booking charged by its minutes).
+  function isSpot(booking) { return /^spot( |$)/.test(String(booking && booking.reason || '')); }
   function countedHours(booking) {
-    if (!booking || booking.reason !== 'spot') return Number(booking && booking.hours) || 0;
+    if (!isSpot(booking)) return Number(booking && booking.hours) || 0;
     var minutes = Math.round(Number(booking.hours) * 60);
     if (!(minutes > 0)) return 0;
     return 30 * Math.max(1, Math.ceil((minutes - 5) / 30)) / 60;
@@ -4125,6 +4128,7 @@ var ArenaCore = (function () {
       result = { billId:id, totalPaise:charge.totalPaise };
     } else if (cmd.type === 'PAY') {
       var target = find(state.Bills, cmd.billId), amount = money(cmd.amountPaise);
+      check(!isVoidedBill(state, target.id), 'This bill was cancelled. Nothing is owed on it.');
       check(amount <= target.totalPaise - target.paidPaise, 'Payment exceeds the outstanding amount.');
       payMethod(state, cmd.method);
       state.Payments.push({id:id,billId:target.id,amountPaise:amount,method:cmd.method,createdMs:now});
@@ -4140,7 +4144,23 @@ var ArenaCore = (function () {
     }
     return result;
   }
-  return { bowlingRates:bowlingRates, bowlingMinutes:bowlingMinutes, scanners:scanners, payMethod:payMethod, payParts:payParts, rates:rates, pricesFor:pricesFor, rateSetting:rateSetting, bill:bill, execute:execute, check:check, startTime:startTime, nextNumber:nextNumber, isVoidedBill:isVoidedBill, carryOf:carryOf, engineFor:engineFor, run:run, freshStart:freshStart, pausedMs:pausedMs, charge:charge, countedHours:countedHours, gtaRates:gtaRates, isGta:isGta };
+  // One step of a save that may be refused without refusing the rest (what the night moves by itself, one bill after another): refused, every
+  // row is put back as it was before it. Rows and tables stay the same objects. Returns whether it was done.
+  function apart(state, step) {
+    var kept = Object.keys(state).filter(function (t) { return Array.isArray(state[t]); }).map(function (t) { return { name: t, list: state[t], rows: state[t].slice(), was: state[t].map(function (r) { return Object.assign({}, r); }) }; });
+    try { step(); return true; }
+    catch (error) {
+      if (!error || !error.userFacing) throw error;
+      kept.forEach(function (k) {
+        k.rows.forEach(function (r, i) { if (!r || typeof r !== 'object') return; Object.keys(r).forEach(function (f) { if (!(f in k.was[i])) delete r[f]; }); Object.assign(r, k.was[i]); });
+        k.list.length = 0;
+        k.rows.forEach(function (r) { k.list.push(r); });
+        state[k.name] = k.list;
+      });
+      return false;
+    }
+  }
+  return { apart:apart, isSpot:isSpot, bowlingRates:bowlingRates, bowlingMinutes:bowlingMinutes, scanners:scanners, payMethod:payMethod, payParts:payParts, rates:rates, pricesFor:pricesFor, rateSetting:rateSetting, bill:bill, execute:execute, check:check, startTime:startTime, nextNumber:nextNumber, isVoidedBill:isVoidedBill, carryOf:carryOf, engineFor:engineFor, run:run, freshStart:freshStart, pausedMs:pausedMs, charge:charge, countedHours:countedHours, gtaRates:gtaRates, isGta:isGta };
 })();
 
 
@@ -4584,14 +4604,15 @@ var ArenaLifecycle=(function(){
   if(c.type==='FLOOR_PENDING_DUE'){
    // Every bill left open on a screen cut off goes to Pending by itself (floorPendingDue), under its name or the next Customer letter, kept for the
    // day it was played. Any open screen asks; nothing is kept pending twice, and nothing to do is not an error.
-   var kept=0,keptPaise=0,due=floorPendingDue(s,now,c.held);
+   var kept=0,keptPaise=0,closed=0,due=floorPendingDue(s,now,c.held);
    // Named by the bill, never by its place in the list, so a screen names it the same (owner, 5 December).
    due.forEach(function(t){
-    var r=execute(s,{type:'SETTLE_REVIEW',tabId:t.id,settlement:'pay',pending:{name:'',phone:''},discountType:'none',discountValue:0,amountPaise:0,method:'cash'},actor,now,id+'-'+t.id);
-    var b=row(s.Bills,r.billId);
+    // One that cannot be kept is left as it is and the others still go (found 15 December).
+    var r=null;if(!ArenaCore.apart(s,function(){r=execute(s,{type:'SETTLE_REVIEW',tabId:t.id,settlement:'pay',pending:{name:'',phone:''},discountType:'none',discountValue:0,amountPaise:0,method:'cash'},actor,now,id+'-'+t.id);}))return;
+    closed++;var b=row(s.Bills,r.billId);
     if(b.totalPaise>b.paidPaise){kept++;keptPaise+=b.totalPaise-b.paidPaise;}
    });
-   return {posted:kept,closed:due.length,amountPaise:keptPaise,noop:!due.length,message:kept?'Pending '+(keptPaise/100)+' from bills nobody settled.':'Nothing is due to pending.'};
+   return {posted:kept,closed:closed,amountPaise:keptPaise,noop:!closed,message:kept?'Pending '+(keptPaise/100)+' from bills nobody settled.':'Nothing is due to pending.'};
   }
   if(c.type==='GROUP_TABS'){
    // Consoles already playing become one group on one bill (owner, 20 October): every charge, payment and reminder moves
@@ -5287,7 +5308,7 @@ var ArenaSales=(function(){
   var moved=0;s.Segments.concat(s.Orders).forEach(function(x){if(x.tabId===source.id){x.tabId=destination.id;moved++;}});
   if(moved){s.Notes=s.Notes||[];s.Notes.push({id:id+'-moved',kind:'MOVED_FROM',text:JSON.stringify({segments:movedSegments,orders:movedOrders}),refsJson:JSON.stringify([destination.id]),createdMs:now});}(s.Advances||[]).forEach(function(a){if(a.tabId===source.id&&a.status==='held')a.tabId=destination.id;});check(moved>0,'This source tab has no charges.');source.status='merged';return {tabId:destination.id,message:'Added to '+destination.customer+'’s bill.'};
  }
- return {handles:function(t){return ['SAVE_PRODUCT','REMOVE_PRODUCT','QUICK_TAB','ADD_ORDER','ADD_ITEMS','UPDATE_ORDER','TAKE_ITEMS','MOVE_CHARGE','CONSOLIDATE_TABS','STOCK','STOCK_COUNT'].indexOf(t)>=0;},execute:execute,stockOf:stockOf,stockReport:stockReport};
+ return {handles:function(t){return ['SAVE_PRODUCT','REMOVE_PRODUCT','QUICK_TAB','ADD_ORDER','ADD_ITEMS','UPDATE_ORDER','TAKE_ITEMS','MOVE_CHARGE','CONSOLIDATE_TABS','STOCK','STOCK_COUNT'].indexOf(t)>=0;},execute:execute,takeStock:takeStock,returnStock:returnStock,stockOf:stockOf,stockReport:stockReport};
 })();
 
 
@@ -5301,7 +5322,8 @@ var ArenaCredits=(function(){
   function amount(n){check(Number.isSafeInteger(n)&&n>0&&n<=100000000,'Enter a positive amount in paise.');return n;}
   function obligations(s,accountId){
     var rows=(s.CreditEntries||[]).filter(function(e){return e.accountId===accountId&&e.amountPaise>0;}).map(function(e){return {id:e.id,kind:'entry',label:e.label,purchaser:e.purchaser,createdMs:e.createdMs,opening:e.kind==='opening',outstandingPaise:e.amountPaise-(s.CreditAllocations||[]).filter(function(a){return a.kind==='entry'&&a.targetId===e.id;}).reduce(function(n,a){return n+a.amountPaise;},0)};});
-    (s.CreditTransfers||[]).filter(function(t){return t.accountId===accountId;}).forEach(function(t){var b=find(s.Bills,t.billId),d=(s.BillDetails||[]).find(function(x){return x.id===b.id;}),legacy=(s.Sessions||[]).find(function(x){return x.id===b.sessionId;});rows.push({id:b.id,kind:'bill',label:'Bill '+b.id,purchaser:d?d.customer:legacy?legacy.customer:'Previous bill',createdMs:t.createdMs,opening:false,outstandingPaise:b.totalPaise-b.paidPaise});});
+    // A bill cancelled since owes nothing.
+    (s.CreditTransfers||[]).filter(function(t){return t.accountId===accountId&&!ArenaCore.isVoidedBill(s,t.billId);}).forEach(function(t){var b=find(s.Bills,t.billId),d=(s.BillDetails||[]).find(function(x){return x.id===b.id;}),legacy=(s.Sessions||[]).find(function(x){return x.id===b.sessionId;});rows.push({id:b.id,kind:'bill',label:'Bill '+b.id,purchaser:d?d.customer:legacy?legacy.customer:'Previous bill',createdMs:t.createdMs,opening:false,outstandingPaise:b.totalPaise-b.paidPaise});});
     rows.forEach(function(r){check(Number.isSafeInteger(r.outstandingPaise)&&r.outstandingPaise>=0,'Credit ledger does not reconcile. Owner review required.');});
     return rows.filter(function(r){return r.outstandingPaise>0;}).sort(function(a,b){return Number(b.opening)-Number(a.opening)||a.createdMs-b.createdMs||a.id.localeCompare(b.id);});
   }
@@ -5631,8 +5653,10 @@ var ArenaCorrections = (function () {
       // A booking's own bill (a screen may not hold an older booking: the bill alone is enough to know it), never a split one's.
       check(!onTurf || (tab.kind === 'turf' && bookingsHere.every(function (b) { return b.split !== 'yes'; })), 'This is a player’s share of a booking. Change it on the booking.');
       check(!(state.Advances || []).some(function (a) { return a.tabId === tab.id && a.status === 'held'; }), 'Money was paid in advance on this bill. Take it back first.');
-      bookingsHere.forEach(function (b) {
-        record(state, id + '-b-' + b.id.slice(0, 8), 'booking_void', b.id, 'status', 'booked', 'cancelled', why, actor, now);
+      bookingsHere.forEach(function (b, i) {
+        // Numbered: courts booked together start with the same letters, and two history lines of one name stop the Sheet being read at all
+        // (found 15 December).
+        record(state, id + '-b-' + i, 'booking_void', b.id, 'status', 'booked', 'cancelled', why, actor, now);
         b.status = 'cancelled';
         b.reason = 'Void · ' + why;
         b.updatedMs = now;
@@ -5699,6 +5723,8 @@ var ArenaCorrections = (function () {
     check(Number.isSafeInteger(amount) && amount >= 0 && amount <= 100000000, 'Enter the amount actually received.');
     ArenaCore.payMethod(state, method);
     check(amount !== payment.amountPaise || method !== payment.method, 'Enter a different amount.');
+    // What it paid for is cancelled, so a smaller amount would put part of it back on the account as owed (found 15 December).
+    check(amount === 0 || !(state.CreditAllocations || []).some(function (a) { return a.receiptId === payment.id && a.kind === 'bill' && ArenaCore.isVoidedBill(state, a.targetId); }), 'This was paid for something cancelled since. It can only be taken back whole: enter 0.');
     state.CreditAllocations = state.CreditAllocations || [];
     state.CreditAllocations.filter(function (a) { return a.receiptId === payment.id; }).forEach(function (a, i) {
       state.CreditAllocations.push({ id: id + '-undo-' + i, receiptId: id, accountId: a.accountId, kind: a.kind, targetId: a.targetId, amountPaise: -a.amountPaise });
@@ -5877,9 +5903,11 @@ var ArenaViews = (function () {
       // A booking's bill still open, however old: its bills (a voided one too) come with it, so a screen decides about it as the server.
       (state.Tabs || []).forEach(function (t) { if (t.status === 'open' && (t.kind === 'turf' || t.kind === 'turf_player')) turfTabs[t.id] = true; });
     }
+    // The bill of a membership not cancelled comes too, so its sheet can say what was paid and take it off.
+    var membershipBills = typeof ArenaTurf !== 'undefined' ? ArenaTurf.memberBills(state) : {};
     var bills = (state.Bills || []).filter(function (b) {
       var d = details[b.id];
-      return b.totalPaise > b.paidPaise || (d && (d.createdMs >= now - RECENT_BILL_MS || has(turfTabs, d.tabId)));
+      return b.totalPaise > b.paidPaise || has(membershipBills, b.id) || (d && (d.createdMs >= now - RECENT_BILL_MS || has(turfTabs, d.tabId)));
     });
     bills.forEach(function (b) { billIds[b.id] = true; refIds[b.id] = true; if (details[b.id]) tabs[details[b.id].tabId] = true; });
     (state.CreditTransfers || []).forEach(function (t) { refIds[t.billId] = true; });
@@ -5905,6 +5933,12 @@ var ArenaViews = (function () {
     (state.TurfPlayers || []).forEach(function (p) { if (p.tabId && turfLive.some(function (b) { return b.id === p.bookingId; })) tabs[p.tabId] = true; });
     var carryLines = {};
     (state.Carries || []).forEach(function (c) { if (c.orderId) carryLines[c.orderId] = true; });
+    // And a booking's own share moved onto another booking's bill, and what its players share wherever it was bought, so a screen works
+    // the booking out as the server does.
+    var shownBookings = index(turfLive);
+    (state.Orders || []).forEach(function (o) { if ((o.status === 'shared' || o.status === 'active' && (o.category === 'Turf' || o.category === 'Shared items')) && !has(tabs, o.tabId) && typeof ArenaTurf !== 'undefined' && has(shownBookings, ArenaTurf.meta(o).bookingId)) carryLines[o.id] = true; });
+    var advancePaid = {};
+    payments.forEach(function (p) { advancePaid[String(p.id).replace(/-used-.*$/, '')] = true; });
     var out = {
       Equipment: state.Equipment || [],
       Sessions: (state.Sessions || []).filter(function (s) { return s.status === 'active'; }),
@@ -5918,7 +5952,9 @@ var ArenaViews = (function () {
       // Players still being settled, and those who stopped earlier with their charge kept on a bill still open.
       Endings: (state.Endings || []).filter(function (e) { return (e.status === 'review' && has(tabs, e.reviewTabId)) || (e.status === 'shared' && has(tabs, e.originalTabId)); }),
       Pauses: (state.Pauses || []).filter(function (p) { return has(segmentIds, p.segmentId); }),
-      Advances: (state.Advances || []).filter(function (a) { return a.status === 'held' && has(tabs, a.tabId); }),
+      // Money paid in advance still held, and any used on a bill shown, so the screen corrects such a bill as the server does (found 15
+      // December: it showed the advance taken back with the rest, or a bill voided that the server then refused).
+      Advances: (state.Advances || []).filter(function (a) { return a.status === 'held' ? has(tabs, a.tabId) : has(advancePaid, a.id); }),
       // A reminder shows only while its station is still running.
       Reminders: (state.Reminders || []).filter(function (r) { return r.status === 'set' && segments.some(function (g) { return g.unitId === r.unitId && g.status === 'active'; }); }),
       // Turf bookings still held, from yesterday on. Older days are fetched on request.
@@ -6301,6 +6337,21 @@ var ArenaReports = (function () {
       });
       return left;
     };
+    // Snacks and drinks shared among a booking's players are one line on each player's bill ("Shared items"): for the report they are the
+    // Snacks, Beverages and Ice cream that were bought, in their proportion (found 15 December: money paid for them was in no
+    // part of the report and missing from Reconciliation).
+    var pools = {};
+    (state.Orders || []).forEach(function (o) {
+      if (o.status !== 'shared') return;
+      var m = ArenaTurf.meta(o), key = m.bookingId + '|' + m.pool + '|' + !!m.fixed;
+      pools[key] = pools[key] || {};
+      pools[key][o.category] = (pools[key][o.category] || 0) + o.totalPaise;
+    });
+    var goodsOf = function (o) {
+      if (o.category !== 'Shared items') return [[o.category, o.totalPaise]];
+      var m = ArenaTurf.meta(o), of = pools[m.bookingId + '|' + m.group + '|' + !!m.fixed] || { Snacks: 1 }, names = Object.keys(of), whole = names.reduce(function (n, k) { return n + of[k]; }, 0), given = 0;
+      return names.map(function (k, i) { var part = i === names.length - 1 ? o.totalPaise - given : whole ? Math.round(o.totalPaise * of[k] / whole) : 0; given += part; return [k, part]; });
+    };
     var makeUp = function (detail) {
       var m = { gaming: 0, products: 0, turf: 0, turfOff: 0, brought: 0, gamingBy: {}, productBy: {}, turfBy: {}, turfPlaces: {}, gamingOn: {}, productOn: {} };
       // Each part also named with the day it was played or bought, for naming the money paid for it (owner, 2 November:
@@ -6325,7 +6376,7 @@ var ArenaReports = (function () {
           add(m.turfPlaces, place, o.totalPaise);
           add(m.turfBy, (place === 'Turf' ? 'turf' : place) + '@' + (bookingDays[part.bookingId] || dateKeyOf(state, detail.createdMs)), o.totalPaise);
         } else if (GAMING.indexOf(o.category) >= 0) { m.gaming += o.totalPaise; add(m.gamingBy, o.category, o.totalPaise); add(m.gamingOn, on(o.category, o.createdMs), o.totalPaise); }
-        else { m.products += o.totalPaise; add(m.productBy, o.category, o.totalPaise); add(m.productOn, on(o.category, o.createdMs), o.totalPaise); }
+        else { m.products += o.totalPaise; goodsOf(o).forEach(function (g) { add(m.productBy, g[0], g[1]); add(m.productOn, on(g[0], o.createdMs), g[1]); }); }
       });
       // A bill's discount comes off its games and its court, never its snacks and drinks, which are always at their full price (owner,
       // 15 November: "that is snacks … obviously full right?"); only a discount larger than the games and the court reaches them.
@@ -6338,21 +6389,25 @@ var ArenaReports = (function () {
       // brought from an earlier bill is pending collected.
       m.parts = {};
       spread(m.gamingOn, m.gamingShare, m.parts);
-      spread(m.productOn, m.productShare, m.parts);
+      spread(m.productOn, Math.min(m.productShare, m.products), m.parts);
       spread(m.turfBy, m.turfShare, m.parts);
       // A balance brought from an earlier bill is that bill's own parts (its games and snacks, by the day each was played or bought),
       // so it is counted once, here, where it is paid, under its own names (owner, 16 November: Pool 4 moved to PS5 5 and paid with it
       // read Left pending ₹350 in Reconciliation). One with money already paid on it brings what is left of its parts once that money
       // is taken off (owner, 17 November: Customer B's "Snooker 1 · From earlier" ₹180, the rest of a game part paid, was named
       // nowhere and left out of Left pending).
+      var broughtParts = {};
       (ordersBy[detail.tabId] || []).forEach(function (o) {
         if (o.status !== 'active' || o.category !== 'Carried') return;
         var from = ArenaTurf.meta(o).carryOf || '', bl = from ? (state.Bills || []).find(function (x) { return x.id === from; }) : null, own = bl ? partsFor(from) : null;
         if (own && Number(bl.paidPaise) > 0) own = leftAfter(own, Number(bl.paidPaise));
         var sum = own ? Object.keys(own).reduce(function (n, k) { return n + own[k]; }, 0) : 0;
-        if (own && sum === o.totalPaise) Object.keys(own).forEach(function (k) { add(m.parts, k, own[k]); });
-        else add(m.parts, 'pending', o.totalPaise);
+        if (own && sum === o.totalPaise) Object.keys(own).forEach(function (k) { add(broughtParts, k, own[k]); });
+        else add(broughtParts, 'pending', o.totalPaise);
       });
+      // A discount larger than what is the bill's own comes off the balance brought onto it (found 15 December: ₹10 off a bill that was only
+      // a balance left ₹10 too much in Left pending).
+      spread(broughtParts, Math.max(0, m.productShare - m.products), m.parts);
       return m;
     };
     // The parts of any bill not voided, whatever day it was made (an advance paid on the day of play for a bill closed later).
@@ -6499,31 +6554,46 @@ var ArenaReports = (function () {
       // Cash + UPI made together: the UPI fills first, so the snacks (filled last) fall on the cash (owner, 15 November: cash first).
       return (billPayments[billId] || []).slice().sort(function (a, b) { return a.p.createdMs - b.p.createdMs || Number(a.p.method === 'cash') - Number(b.p.method === 'cash') || (a.p.id < b.p.id ? -1 : a.p.id > b.p.id ? 1 : 0); });
     };
-    var fillOf = function (billId, parts) {
-      if (fills[billId]) return fills[billId];
-      var keys = Object.keys(parts).filter(function (k) { return parts[k] > 0; }).sort(function (a, b) { return fillRank(a) - fillRank(b) || (a < b ? -1 : a > b ? 1 : 0); });
-      var left = {}, each = {};
+    // events: the bill's payments in order ({ id, paise, undo: the payment it takes back }). Gives what each filled and what is left owed.
+    var fillParts = function (keys, parts, events) {
+      var left = {}, each = {}, over = {};
       keys.forEach(function (k) { left[k] = parts[k]; });
-      paymentsOfBill(billId).forEach(function (item) {
-        var bits = {}, amount = item.p.amountPaise;
-        if (item.undoes) {
-          // Taken back: what the payment filled is owed again.
-          var was = each[item.undoes] || {};
-          Object.keys(was).forEach(function (k) { bits[k] = -was[k]; left[k] = (left[k] || 0) + was[k]; });
-        } else if (amount >= 0) {
-          var rest = amount;
+      events.forEach(function (ev) {
+        var bits = {}, rest = ev.paise;
+        if (ev.undo && each[ev.undo]) {
+          // Taken back: what the payment filled is owed again, and the next payment pays for it (found 15 December: a bill paid, its payment
+          // taken back the next day and paid again was missing from that day's Reconciliation).
+          Object.keys(each[ev.undo]).forEach(function (k) { bits[k] = -each[ev.undo][k]; left[k] = (left[k] || 0) + each[ev.undo][k]; });
+          // What it paid beyond the bill (items moved off it since) was never owed here.
+          if (over[ev.undo]) { left[keys[keys.length - 1]] -= over[ev.undo]; over[ev.undo] = 0; }
+          // Another payment that came to more than was left then pays for it.
+          Object.keys(over).forEach(function (id) { keys.forEach(function (k) { var take = Math.min(over[id], left[k]); if (take > 0) { left[k] -= take; over[id] -= take; } }); });
+        } else if (rest >= 0) {
           keys.forEach(function (k) { var take = Math.min(rest, left[k]); if (take > 0) { bits[k] = take; left[k] -= take; rest -= take; } });
           // More than the bill (rounding of an older bill): kept on its last part, so every rupee received is counted.
+          if (rest > 0 && keys.length) over[ev.id] = rest;
           if (rest > 0 && keys.length) bits[keys[keys.length - 1]] = (bits[keys[keys.length - 1]] || 0) + rest;
         } else {
           // Money handed back (an advance's balance): taken off the parts filled last.
-          var owed = -amount;
+          var owed = -rest;
           keys.slice().reverse().forEach(function (k) { var give = Math.min(owed, parts[k] - left[k]); if (give > 0) { bits[k] = -give; left[k] += give; owed -= give; } });
           if (owed > 0 && keys.length) bits[keys[0]] = (bits[keys[0]] || 0) - owed;
         }
-        each[item.p.id] = bits;
+        each[ev.id] = bits;
       });
-      regroupMoved(each, keys, paymentsOfBill(billId).map(function (item) { return item.p; }));
+      regroupMoved(each, keys, events.map(function (ev) { return { id: ev.id, amountPaise: ev.paise }; }));
+      // A payment whose lines were regrouped gives back the lines it ended with.
+      events.forEach(function (ev) {
+        if (!ev.undo || !each[ev.undo]) return;
+        each[ev.id] = {};
+        Object.keys(each[ev.undo]).forEach(function (k) { each[ev.id][k] = -each[ev.undo][k]; });
+      });
+      return { each: each, left: left };
+    };
+    var fillOf = function (billId, parts) {
+      if (fills[billId]) return fills[billId];
+      var keys = Object.keys(parts).filter(function (k) { return parts[k] > 0; }).sort(function (a, b) { return fillRank(a) - fillRank(b) || (a < b ? -1 : a > b ? 1 : 0); });
+      var each = fillParts(keys, parts, paymentsOfBill(billId).map(function (item) { return { id: item.p.id, paise: item.p.amountPaise, undo: item.undoes || '' }; })).each;
       fills[billId] = each;
       return each;
     };
@@ -6590,6 +6660,23 @@ var ArenaReports = (function () {
       placeOfTab[tabId] = place || saleFor[tabId] || '';
       return placeOfTab[tabId];
     };
+    // Where a credit account belongs: where most of its bills were, else the courts its academy plays on, else the gaming floor.
+    var accountPlaces = {};
+    var accountPlace = function (accountId) {
+      if (accountId in accountPlaces) return accountPlaces[accountId];
+      var sums = {}, best = '', note = function (place, n) { sums[place] = (sums[place] || 0) + n; if (!best || sums[place] > sums[best]) best = place; };
+      (state.CreditTransfers || []).forEach(function (t) {
+        if (t.accountId !== accountId || !details[t.billId]) return;
+        var tab = details[t.billId].tabId;
+        note(tabPlace(tab) || ((ordersBy[tab] || []).some(function (o) { return o.status === 'active' && o.category === 'Turf'; }) ? 'Turf' : 'Gaming floor'), t.amountPaise);
+      });
+      if (!best) {
+        var club = ArenaTurf.academies(state).find(function (a) { return a.accountId === accountId; });
+        if (club) Object.keys(club.coach || {}).forEach(function (court) { if (Number(club.coach[court]) > 0) note(COURT_PLACE[court] || 'Turf', 1); });
+      }
+      accountPlaces[accountId] = best || 'Gaming floor';
+      return accountPlaces[accountId];
+    };
     // How much of each part of a venue's bill is the venue's: its court, membership, rentals and the snacks bought on it, less
     // anything moved onto it from a system; games and the turf are never a court venue's.
     var ownedShare = function (detail) {
@@ -6597,9 +6684,11 @@ var ArenaReports = (function () {
       var place = tabPlace(detail.tabId), gross = {}, moved = {};
       (ordersBy[detail.tabId] || []).forEach(function (o) {
         if (o.status !== 'active' || o.category === 'Turf' || o.category === 'Carried' || GAMING.indexOf(o.category) >= 0) return;
-        var key = o.category + '@' + dateKeyOf(state, o.createdMs || detail.createdMs);
-        gross[key] = (gross[key] || 0) + o.totalPaise;
-        if (movedOrder[o.id]) moved[key] = (moved[key] || 0) + o.totalPaise;
+        goodsOf(o).forEach(function (g) {
+          var key = g[0] + '@' + dateKeyOf(state, o.createdMs || detail.createdMs);
+          gross[key] = (gross[key] || 0) + g[1];
+          if (movedOrder[o.id]) moved[key] = (moved[key] || 0) + g[1];
+        });
       });
       ownedOf[detail.id] = function (key) {
         var name = key.split('@')[0];
@@ -6607,7 +6696,8 @@ var ArenaReports = (function () {
         // moved onto Snooker 1 was counted by neither side).
         if (OTHER_PLACES.indexOf(name) >= 0) return 1;
         if (!place) return 0;
-        if (name === place) return 1;
+        // A balance brought whose own bill no longer says what it was for goes with the bill it is paid on.
+        if (name === place || name === 'pending') return 1;
         if (!(key in gross)) return 0;
         return gross[key] > 0 ? 1 - (moved[key] || 0) / gross[key] : 0;
       };
@@ -6624,7 +6714,7 @@ var ArenaReports = (function () {
     // bill: the court first, then the rest. So a ₹500 court paid on the day and a ₹100 juice left pending is ₹100 of Beverages
     // when the pending is paid.
     var SHARED = ['Snacks', 'Beverages', 'Ice cream'], SNACKS = 'Snacks & drinks';
-    var fineOf = function (name, place) { return name === place ? 'court' : name === 'Membership' ? 'membership' : name === 'Rentals' ? 'rentals' : SHARED.indexOf(name) >= 0 ? name : ''; };
+    var fineOf = function (name, place) { return name === place || name === 'pending' ? 'court' : name === 'Membership' ? 'membership' : name === 'Rentals' ? 'rentals' : SHARED.indexOf(name) >= 0 ? name : ''; };
     // A side of the business (owner, 14 November): badminton and pickleball for their owner, or the gaming floor and the turf
     // (owner, 14 November: "just like how we did for badminton and pickleball, we need to do same for gamingfloor and turf …
     // do not include badminton and pickleball to gamingfloor+turf"). side.own(detail) gives the share of each part of a bill
@@ -6653,22 +6743,11 @@ var ArenaReports = (function () {
         if (fillsOf[detail.id]) return fillsOf[detail.id];
         var parts = partsFor(detail.id) || {};
         var keys = Object.keys(parts).filter(function (k) { return parts[k] > 0; }).sort(function (a, c) { return fillRank(a) - fillRank(c) || (a < c ? -1 : a > c ? 1 : 0); });
-        var left = {}, each = {}, events = [];
-        keys.forEach(function (k) { left[k] = parts[k]; });
+        var events = [], each = {};
         (state.Payments || []).forEach(function (x) { if (x.billId === detail.id && !undoneSameDay[x.id]) events.push({ id: x.id, at: x.createdMs, cash: x.method === 'cash', paise: x.amountPaise, undo: x.amountPaise < 0 ? ((state.Corrections || []).find(function (c) { return c.kind === 'payment_reversal' && c.id === x.id; }) || {}).targetId : '' }); });
         (state.CreditAllocations || []).forEach(function (a) { if (a.kind === 'bill' && a.targetId === detail.id) { var pay = (state.Payments || []).find(function (x) { return x.id === a.receiptId; }); events.push({ id: a.receiptId, at: pay ? pay.createdMs : 0, paise: a.amountPaise, undo: '' }); } });
         events.sort(function (a, c) { return a.at - c.at || Number(!!a.cash) - Number(!!c.cash) || (a.id < c.id ? -1 : a.id > c.id ? 1 : 0); });
-        var raw = {};
-        events.forEach(function (ev) {
-          var bits = {};
-          if (ev.undo && raw[ev.undo]) Object.keys(raw[ev.undo]).forEach(function (k) { bits[k] = -raw[ev.undo][k]; });
-          else if (ev.paise > 0) {
-            var rest = ev.paise;
-            keys.forEach(function (k) { var take = Math.min(rest, left[k]); if (take > 0) { left[k] -= take; rest -= take; bits[k] = take; } });
-          }
-          raw[ev.id] = bits;
-        });
-        regroupMoved(raw, keys, events.map(function (ev) { return { id: ev.id, amountPaise: ev.paise }; }));
+        var filled = fillParts(keys, parts, events), raw = filled.each, left = filled.left;
         events.forEach(function (ev) { var got = {}; Object.keys(raw[ev.id] || {}).forEach(function (k) { into(got, detail, k, raw[ev.id][k]); }); each[ev.id] = got; });
         var owed = {};
         keys.forEach(function (k) { if (left[k] > 0) into(owed, detail, k, left[k]); });
@@ -6717,8 +6796,8 @@ var ArenaReports = (function () {
         return Math.round(amount * share(detail));
       };
       var shares = function (pay, found) {
-        var out = sharesOf(pay, found), on = pay.billId ? details[pay.billId] : null;
-        if (out.length || !on || !(pay.amountPaise > 0) || !ArenaCore.isVoidedBill(state, on.id)) return out;
+        var on = pay.billId ? details[pay.billId] : null;
+        if (!on || !(pay.amountPaise > 0) || !ArenaCore.isVoidedBill(state, on.id)) return sharesOf(pay, found);
         var home = voidedHome(on), one = {};
         if (home.side !== side.name) return [];
         one[home.at[1]] = pay.amountPaise;
@@ -6736,9 +6815,25 @@ var ArenaReports = (function () {
         if (as === 'credit') {
           var list = [];
           (state.CreditAllocations || []).forEach(function (a) {
+            // Towards a balance the account was opened with, or one corrected by hand: no bill says what it was for, so it is the side the
+            // account belongs to (found 15 December: it was missing from Reconciliation).
+            if (a.receiptId === pay.id && a.kind === 'entry') {
+              var receiptOf = (state.CreditReceipts || []).find(function (r) { return r.id === pay.id; }), home = receiptOf ? accountPlace(receiptOf.accountId) : 'Gaming floor';
+              if ((OTHER_PLACES.indexOf(home) >= 0) === (side.name === 'courts')) list.push({ place: home, as: 'credit', paise: a.amountPaise, by: { account: a.amountPaise } });
+              return;
+            }
             if (a.receiptId !== pay.id || a.kind !== 'bill' || !details[a.targetId]) return;
             var paidFor = details[a.targetId];
-            spread2(Math.round(a.amountPaise * share(paidFor)), 'credit', fill(paidFor).each[pay.id] || {}, side.home(paidFor)).forEach(function (x) { list.push(x); });
+            // A bill cancelled since: the money came in all the same, and belongs where the bill did (found 15 December).
+            if (ArenaCore.isVoidedBill(state, paidFor.id)) {
+              var gone = voidedHome(paidFor), part = {};
+              part[gone.at[1]] = a.amountPaise;
+              if (gone.side === side.name) list.push({ place: gone.at[0], as: 'credit', paise: a.amountPaise, by: part });
+              return;
+            }
+            // What it paid for on this side, as a bill's other payments are counted (found 15 December: by the bill's proportions, part of a
+            // repayment on a badminton and snooker bill was in neither side).
+            spread2(filledHere(paidFor, pay, a.amountPaise), 'credit', fill(paidFor).each[pay.id] || {}, side.home(paidFor)).forEach(function (x) { list.push(x); });
           });
           return list;
         }
@@ -6767,7 +6862,7 @@ var ArenaReports = (function () {
           var paise = Math.round(filled[k] * side.own(bill)(k)), one = {};
           if (!paise) return;
           one[fine] = paise;
-          out2.push({ place: place, as: playDay > payDay ? 'advance' : playDay < payDay ? 'pending' : fine, paise: paise, by: one });
+          out2.push({ place: place, as: playDay > payDay ? 'advance' : playDay < payDay || name === 'pending' ? 'pending' : fine, paise: paise, by: one });
         });
         return out2;
       };
@@ -6834,7 +6929,7 @@ var ArenaReports = (function () {
       // to be applied to badminton+pickleball as well"): those sold through the courts in one Snacks & drinks of this side.
       place: function (detail, name) { var at = tabPlace(detail.tabId); return OTHER_PLACES.indexOf(name) >= 0 ? name : at && SHARED.indexOf(name) >= 0 ? SNACKS : at; },
       fine: fineOf,
-      advance: function (tabId) { return tabPlace(tabId) ? [tabPlace(tabId), 'court'] : null; },
+      advance: function (tabId) { var gone = cancelledVisit(tabId); if (gone) return gone.side === 'courts' ? gone.at : null; return tabPlace(tabId) ? [tabPlace(tabId), 'court'] : null; },
       home: function (detail) { return [tabPlace(detail.tabId), 'court']; }
     });
     out.courts[SNACKS] = blank(SHARED);
@@ -6860,7 +6955,7 @@ var ArenaReports = (function () {
       (ordersBy[detail.tabId] || []).forEach(function (o) {
         if (!court && (o.category === 'Turf' || o.category === 'Rentals')) court = bookingPlace[ArenaTurf.meta(o).bookingId] || '';
         if (!court && o.category === 'Membership') court = memberPlace(o) || '';
-        if (!snack && SHARED.indexOf(o.category) >= 0) snack = o.category;
+        if (!snack && SHARED.indexOf(goodsOf(o)[0][0]) >= 0) snack = goodsOf(o)[0][0];
       });
       var game = (segmentsBy[detail.tabId] || []).find(function (x) { return units[x.unitId]; });
       if (court && court !== 'Turf') return { side: 'courts', at: [court, 'court'] };
@@ -6869,13 +6964,20 @@ var ArenaReports = (function () {
       if (snack) return { side: saleFor[detail.tabId] ? 'courts' : 'floor', at: [SNACKS, snack] };
       return { side: 'floor', at: ['Gaming floor', 'PS5'] };
     };
+    // A visit with everything on it cancelled: money paid in advance for it still belongs where it was (found 15 December: it was said on
+    // both sides, or under the gaming floor).
+    var cancelledVisit = function (tabId) {
+      var lines = ordersBy[tabId] || [], games = segmentsBy[tabId] || [];
+      if (!lines.length && !games.length || lines.some(function (o) { return o.status === 'active'; }) || games.some(function (g) { return g.status !== 'void'; })) return null;
+      return voidedHome({ tabId: tabId });
+    };
     var gameOfTab = function (tabId) { var g = (segmentsBy[tabId] || []).find(function (x) { return x.status !== 'void' && units[x.unitId]; }); return g ? units[g.unitId] : 'PS5'; };
     var floorSide = makeSide({
       name: 'floor',
       own: function (detail) { var courts = tabPlace(detail.tabId) ? ownedShare(detail) : null; return function (k) { return courts ? 1 - courts(k) : 1; }; },
-      place: function (detail, name) { return name === 'turf' ? 'Turf' : GAMING.indexOf(name) >= 0 ? 'Gaming floor' : SHARED.indexOf(name) >= 0 ? SNACKS : OTHER_PLACES.indexOf(name) >= 0 || name === 'pending' ? '' : tabHome(detail.tabId); },
-      fine: function (name, place) { return place === 'Turf' && name === 'turf' ? 'court' : name === 'Rentals' ? 'rentals' : name === 'Membership' ? 'membership' : SHARED.indexOf(name) >= 0 || GAMING.indexOf(name) >= 0 ? name : ''; },
-      advance: function (tabId) { return tabPlace(tabId) ? null : tabHome(tabId) === 'Turf' ? ['Turf', 'court'] : ['Gaming floor', gameOfTab(tabId)]; },
+      place: function (detail, name) { return name === 'turf' ? 'Turf' : GAMING.indexOf(name) >= 0 ? 'Gaming floor' : SHARED.indexOf(name) >= 0 ? SNACKS : OTHER_PLACES.indexOf(name) >= 0 || name === 'pending' && tabPlace(detail.tabId) ? '' : tabHome(detail.tabId); },
+      fine: function (name, place) { return name === 'pending' ? place === 'Turf' ? 'court' : 'Manual' : place === 'Turf' && name === 'turf' ? 'court' : name === 'Rentals' ? 'rentals' : name === 'Membership' ? 'membership' : SHARED.indexOf(name) >= 0 || GAMING.indexOf(name) >= 0 ? name : ''; },
+      advance: function (tabId) { var gone = cancelledVisit(tabId); if (gone) return gone.side === 'floor' ? gone.at : null; return tabPlace(tabId) ? null : tabHome(tabId) === 'Turf' ? ['Turf', 'court'] : ['Gaming floor', gameOfTab(tabId)]; },
       home: function (detail) { return [tabHome(detail.tabId), tabHome(detail.tabId) === 'Turf' ? 'court' : gameOfTab(detail.tabId)]; }
     });
     out.floor = { 'Gaming floor': blank(GAMING.concat(['rentals', 'membership'])), Turf: blank(['court', 'rentals', 'membership']) };
@@ -6901,7 +7003,8 @@ var ArenaReports = (function () {
     var firstDay = dateKeyOf(state, fromMs), lastDay = dateKeyOf(state, toMs - 1), payAt = {}, refNumber = {};
     (state.Payments || []).forEach(function (x) { payAt[x.id] = x.createdMs; });
     (state.References || []).forEach(function (r) { refNumber[r.id] = r.number; });
-    var accountReceipt = {};
+    var accountReceipt = {}, undoes = {};
+    (state.Corrections || []).forEach(function (c) { if (c.kind === 'payment_reversal') undoes[c.id] = c.targetId; });
     (state.CreditAllocations || []).forEach(function (a) { if (a.kind === 'bill') accountReceipt[a.receiptId] = true; });
     var billDay = function (d) {
       var days = Object.keys(partsFor(d.id) || {}).filter(function (k) { return k.indexOf('@') > 0; }).map(function (k) { return k.slice(k.lastIndexOf('@') + 1); }).sort();
@@ -6949,7 +7052,9 @@ var ArenaReports = (function () {
         Object.keys(f.each).forEach(function (pid) {
           var at = payAt[pid] || 0, sum = addMap(f.each[pid]);
           if (accountReceipt[pid]) { fromAccount += sum; return; }
-          if (at < fromMs) before += sum; else if (at >= toMs) after += sum; else e.paidPaise += sum;
+          // Money paid before these dates and handed back in them is Taken back, named below; the bill reads as never paid it (found 15
+          // December: it came off the day's bills and was named as taken back too).
+          if (at < fromMs || undoes[pid] && payAt[undoes[pid]] < fromMs && at < toMs) before += sum; else if (at >= toMs) after += sum; else e.paidPaise += sum;
         });
         // Paid before these dates (an advance) or after them, each bill by name.
         if (before) { e.earlierPaise += before; e.earlier.push({ customer: who, number: number, billId: bl.id, place: home, bookingId: bookingOfTab(d.tabId), paise: before }); }
@@ -7013,7 +7118,10 @@ var ArenaReports = (function () {
         var piece = payPieces[pay.id];
         if (!piece) return;
         var sums = {}, place = {};
-        (piece[sideName] || []).forEach(function (x) { if (lists[x.as]) { sums[x.as] = (sums[x.as] || 0) + x.paise; place[x.as] = place[x.as] || x.place; } });
+        // Today's part of a bill begun on an earlier day is collected for that day's bill, as it is listed (found 15 December: it was said as
+        // Other money received).
+        var earlierBill = pay.billId && details[pay.billId] && pay.amountPaise > 0 && billDay(details[pay.billId]) < firstDay;
+        (piece[sideName] || []).forEach(function (x) { var as = lists[x.as] ? x.as : earlierBill ? 'pending' : ''; if (as) { sums[as] = (sums[as] || 0) + x.paise; place[as] = place[as] || x.place; } });
         Object.keys(sums).forEach(function (as) {
           if (!sums[as]) return;
           var detail = pay.billId ? details[pay.billId] : null, held = !detail && (state.Advances || []).find(function (a) { return a.id === pay.id; });
@@ -7070,7 +7178,7 @@ var ArenaReports = (function () {
         if (o.status !== 'active') return;
         var court = o.category === 'Turf' || o.category === 'Rentals' ? bookingPlace[ArenaTurf.meta(o).bookingId] : '';
         var side = o.category === 'Turf' ? (court && court !== 'Turf' ? 'courts' : 'floor') : GAMING.indexOf(o.category) >= 0 ? 'floor' : tabPlace(tabId) && !movedOrder[o.id] ? 'courts' : 'floor';
-        lines.push({ label: o.label + (Number(o.quantity) > 1 && o.category !== 'Turf' ? ' × ' + o.quantity : ''), paise: Number(o.totalPaise) || 0, side: side, snack: SHARED.indexOf(o.category) >= 0, kind: o.category === 'Turf' ? (court || 'Turf') : o.category });
+        lines.push({ label: o.label + (Number(o.quantity) > 1 && o.category !== 'Turf' ? ' × ' + o.quantity : ''), paise: Number(o.totalPaise) || 0, side: side, snack: SHARED.indexOf(goodsOf(o)[0][0]) >= 0, kind: o.category === 'Turf' ? (court || 'Turf') : o.category });
       });
       return lines;
     };
@@ -7250,7 +7358,9 @@ var ArenaReports = (function () {
     if (cmd.type === 'UPI_MOVE' || cmd.type === 'UPI_MOVE_UNDO') {
       check(typeof cmd.paymentId === 'string' && (cmd.side === 'floor' || cmd.side === 'courts' || cmd.side === 'snacks'), 'Choose the payment.');
       var paid = (state.Payments || []).find(function (x) { return x.id === cmd.paymentId; });
-      check(!!paid && paid.amountPaise > 0 && String(paid.method).indexOf('upi:') === 0, 'Choose a UPI payment.');
+      // An older day's payment is not on every screen: the server decides then (found 15 December: the screen itself refused the transfer).
+      check(!!paid, 'Record not found.');
+      check(paid.amountPaise > 0 && String(paid.method).indexOf('upi:') === 0, 'Choose a UPI payment.');
       state.Settings = state.Settings || [];
       var moveId = 'upiMove-' + cmd.paymentId + '-' + cmd.side, row = state.Settings.find(function (r) { return r.id === moveId; });
       if (cmd.type === 'UPI_MOVE_UNDO') {
@@ -7391,6 +7501,17 @@ var ArenaTurf = (function () {
   // A booking the member already has, which the membership can count in (owner, 14 December: "he played 7-8am and then just now
   // he said he needs membership and include todays as well"): theirs (the same mobile, or the same name without one), on a court of
   // the membership's venue, on a day of its period, no longer than its hours, one payer alone on its bill, nothing paid or bought.
+  // The bills of memberships not cancelled, running on or after a day when one is given: on every screen, and never archived while the
+  // membership runs, so one cancelled months later still takes its money off (found 15 December).
+  function memberBills(state, fromKey) {
+    var out = {};
+    (state.Settings || []).forEach(function (r) {
+      if (String(r.id).indexOf('member-') !== 0 || !r.value) return;
+      var m = memberRow(state, String(r.id).slice(7));
+      if (m && m.billId && !m.cancelledMs && (!fromKey || m.until >= fromKey)) out[m.billId] = true;
+    });
+    return out;
+  }
   function memberCanTake(state, booking, m) {
     var digits = function (s) { return String(s || '').replace(/\D/g, '').slice(-10); };
     var name = function (s) { return String(s || '').trim().toLowerCase(); };
@@ -7475,6 +7596,23 @@ var ArenaTurf = (function () {
   }
   // A spot booking is charged in half hours (ArenaCore.countedHours; owner, 18 November): 55 minutes is the hour's rate.
   function chargedHours(booking) { return ArenaCore.countedHours(booking); }
+  // The hours of a booking taken one by one, each run of them [start, hours]; the last one only as long as the booking runs (2½ hours
+  // are two hours and a half hour, never three; found 15 December).
+  function hourRuns(booking, list) {
+    var end = Number(booking.startHour) + Number(booking.hours), out = [];
+    list.slice().sort(function (a, b) { return a - b; }).forEach(function (x) {
+      var last = out[out.length - 1];
+      if (last && Math.abs(last.start + last.hours - x) < 1e-6) last.hours++; else out.push({ start: x, hours: 1 });
+    });
+    out.forEach(function (run) { if (run.start + run.hours > end + 1e-6) run.hours = end - run.start; });
+    return out;
+  }
+  // A discount is never more than what is charged, also after the booking is made shorter or cheaper.
+  function capDiscount(state, booking) {
+    var most = booking.split === 'yes' ? groupFee(state, booking) : feeOf(booking), over = Math.max(0, Number(booking.discountPaise || 0) - most);
+    if (over) booking.discountPaise = most;
+    return over;
+  }
   function feeOf(booking) { var whole = Number(booking.ratePaise) * chargedHours(booking); return Number.isSafeInteger(whole) ? whole : Math.round(whole / 100) * 100; }
 
   // ---------- Bookings ----------
@@ -7630,7 +7768,9 @@ var ArenaTurf = (function () {
     var out = {}, slots = [booking].concat(linked(state, booking).filter(function (b) { return b.split !== 'yes'; }));
     list.forEach(function (p) {
       var mark = accountOf(state, p.id), team = mark ? academies(state).find(function (a) { return a.accountId === mark.accountId; }) : null;
-      if (mark) out[p.id] = slots.reduce(function (n, b) { return n + (Number(team && team.match[b.court]) || Number(b.ratePaise)) * Number(b.hours); }, 0);
+      // By the hours charged, to the rupee, as the fee itself is: a spot booking of odd minutes gave a share with a fraction of a paisa,
+      // which no bill can be made of, and the night's move to Pending was refused for every booking (found 15 December).
+      if (mark) out[p.id] = slots.reduce(function (n, b) { return n + feeOf(Object.assign({}, b, { ratePaise: Number(team && team.match[b.court]) || Number(b.ratePaise) })); }, 0);
     });
     return out;
   }
@@ -7801,7 +7941,9 @@ var ArenaTurf = (function () {
       });
     }
     var main = tabOf(state, booking.tabId);
-    return !!main && (main.status !== 'open' || playing(state, main.id));
+    // Its turf paid for on another bill (part of a pending bill paid or put on credit, the rest opened again): that bill is closed, so the
+    // turf's price cannot change (found 15 December: a discount then changed a bill already paid).
+    return !!main && (main.status !== 'open' || playing(state, main.id) || turfLines(state, booking.id).some(function (o) { return meta(o).part === 'fee' && o.tabId !== main.id; }));
   }
   // Equal parts of an amount in paise. The paise left over go one each to the first players, so the parts always add up.
   // Equal parts in whole rupees (owner, 20 October: no paise in a share): the rupees left over go one each to the first
@@ -7852,7 +7994,7 @@ var ArenaTurf = (function () {
       // kept beside it for the reports, as a player's share is.
       // A spot booking's line says the time charged, its own minutes under it ("Spot booking · 4:05pm - 5:00pm").
       var off = Number(booking.discountPaise || 0), label = placeWord(booking.court) + ' · ' + (COURT_NAMES[booking.court] || booking.court) + ' · ' + hoursText(chargedHours(booking));
-      var feeWhy = booking.reason === 'spot' ? 'Spot booking · ' + rangeText(booking) : placeWord(booking.court) + ' booking';
+      var feeWhy = ArenaCore.isSpot(booking) ? 'Spot booking · ' + rangeText(booking) : placeWord(booking.court) + ' booking';
       if (off > 0) setLine(state, fee, { tabId: main.id, label: label, quantity: 1, unitPricePaise: feeOf(booking) - off, purchaser: booking.customer, reason: feeWhy, ratesJson: JSON.stringify({ bookingId: booking.id, part: 'fee', ratePaise: Number(booking.ratePaise), hours: Number(booking.hours), grossPaise: feeOf(booking), discountPaise: off }) }, now, id + '-fee');
       // A spot booking's odd minutes (owner, 14 November): one line at its price, the hour's rate for its minutes.
       else if (Math.round(Number(booking.hours) * 60) % 30) setLine(state, fee, { tabId: main.id, label: label, quantity: 1, unitPricePaise: feeOf(booking), purchaser: booking.customer, reason: feeWhy, ratesJson: JSON.stringify({ bookingId: booking.id, part: 'fee', ratePaise: Number(booking.ratePaise), hours: Number(booking.hours), grossPaise: feeOf(booking) }) }, now, id + '-fee');
@@ -7881,7 +8023,11 @@ var ArenaTurf = (function () {
       setLine(state, share, { tabId: p.tabId, label: 'Turf share · ' + (mine.of === 2 ? 'Team ' + p.team + ' · ' : '') + mine.list.length + (mine.list.length === 1 ? ' player' : ' players'), quantity: 1, unitPricePaise: net, purchaser: p.name, reason: 'Turf share', ratesJson: JSON.stringify({ bookingId: booking.id, part: 'share', playerId: p.id, grossPaise: gross, discountPaise: gross - net, players: sharing.length, team: mine.of === 2 ? p.team : '' }) }, now, id + '-share-' + p.id);
     });
     // Items for Team A, Team B or everyone: what the group bought, shared equally among its players.
-    var lines2 = poolLines(state, booking.id).filter(function (o) { return !meta(o).fixed; });
+    // Nobody has paid any more (the bill that fixed them was opened again): what was shared while they were fixed is shared again with the rest
+    // (found 15 December: a player taken off then took a share of the drinks away with nobody to pay it).
+    poolLines(state, booking.id).filter(function (o) { return meta(o).fixed; }).forEach(function (o) { voidLine(o, 'Shared again'); });
+    pooled(state, booking.id).filter(function (o) { return meta(o).fixed; }).forEach(function (o) { o.ratesJson = JSON.stringify(Object.assign({}, meta(o), { fixed: false })); o.revision = Number(o.revision || 1) + 1; });
+    var lines2 = poolLines(state, booking.id);
     GROUPS.forEach(function (group) {
       var total = pooled(state, booking.id).filter(function (o) { return meta(o).pool === group && !meta(o).fixed; }).reduce(function (n, o) { return n + o.totalPaise; }, 0), who = total ? members(state, booking, group) : [];
       lines2.filter(function (o) { return meta(o).group === group && !who.some(function (p) { return p.id === meta(o).playerId; }); }).forEach(function (o) { voidLine(o, 'Shared again'); });
@@ -7927,12 +8073,12 @@ var ArenaTurf = (function () {
     return main;
   }
   function moneyMoved(state, booking) {
-    var tabs = [booking.tabId].concat(players(state, booking).map(function (p) { return p.tabId; })).filter(Boolean);
+    var tabs = [booking.tabId].concat(players(state, booking).map(function (p) { return p.tabId; })).filter(Boolean), own = [booking.id].concat(linked(state, booking).map(function (b) { return b.id; }));
     return tabs.some(function (tid) {
       var t = tabOf(state, tid);
       return (t && t.status !== 'open' && t.status !== 'void') || itemsOn(state, tid) || held(state, tid) || playing(state, tid) ||
         (state.BillDetails || []).some(function (d) { return d.tabId === tid && !ArenaCore.isVoidedBill(state, d.id); });
-    }) || pooled(state, booking.id).length > 0 || (state.Orders || []).some(function (o) { return o.status === 'active' && carried(o) && tabs.indexOf(o.tabId) >= 0; });
+    }) || pooled(state, booking.id).length > 0 || (state.Orders || []).some(function (o) { return o.status === 'active' && tabs.indexOf(o.tabId) >= 0 && (carried(o) || o.category === 'Turf' && Number(o.totalPaise) > 0 && own.indexOf(meta(o).bookingId) < 0); });
   }
   function playerTab(state, booking, player, now, id) {
     var t = { id: id + '-tab', customer: (player.name + ' · Turf').slice(0, 80), phone: '', status: 'open', createdMs: now, kind: 'turf_player' };
@@ -7941,6 +8087,12 @@ var ArenaTurf = (function () {
   }
   function team(value) { check(TEAMS.indexOf(value) >= 0, 'Choose Team A or Team B.'); return value; }
   // A player's name is optional (owner, 20 October): without one they are Player 1, Player 2… in the order they join.
+  // The number is the next one free among those playing, the same on the screen and the server (a screen does not hold players removed).
+  function nextPlayer(state, booking) {
+    var here = players(state, booking), n = here.length + 1;
+    while (here.some(function (p) { return p.name === 'Player ' + n; })) n++;
+    return 'Player ' + n;
+  }
   function playerName(value, fallback) { var name = String(value || '').trim() || fallback || ''; check(name.length >= 1 && name.length <= 60, 'Enter the player’s name.'); return name; }
   function discountOf(state, booking, value) {
     check(Number.isSafeInteger(value) && value >= 0 && value <= groupFee(state, booking), 'The discount must be between ₹0 and the charge.');
@@ -8105,7 +8257,9 @@ var ArenaTurf = (function () {
         var st = settlement(state, b).state;
         if (st !== 'open' && st !== 'part') return;
         // Named by the booking, never by its place in the list, so a screen (holding fewer bookings) names it the same (owner, 5 December).
-        var done = keepPending(state, b, '', actor, now, id + '-' + b.id);
+        // One that cannot be kept is left as it is and the others still go (found 15 December: one stopped them all, every night).
+        var done = null;
+        if (!ArenaCore.apart(state, function () { done = keepPending(state, b, '', actor, now, id + '-' + b.id); })) return;
         kept += done.waiting;
         keptPaise += done.total;
       });
@@ -8115,27 +8269,33 @@ var ArenaTurf = (function () {
       // Academy slots that have ended go to the academy's credit account, with their items named; so do academy players in a
       // match. Run by the screen once a slot is over; nothing is moved twice. Credit on the slot (owner, 21 October) moves one
       // booking now (cmd.id), or one academy player of it (cmd.playerId), before it ends.
-      var posted = 0;
+      // A booking this screen does not hold (an older day opened on the board): the server decides (found 15 December).
+      check(!cmd.id || (state.TurfBookings || []).some(function (b) { return b.id === cmd.id; }), 'Booking not found.');
+      // By itself, one that cannot be moved is left as it is and the others still go (found 15 December: one stopped every academy's slot of
+      // the night). By hand, why not is said.
+      var posted = 0, one = function (move) { if (cmd.id) move(); else ArenaCore.apart(state, move); };
       booked(state).forEach(function (b, n) {
         // By itself two hours after the slot ends, if nobody has put it on the account by then (owner, 24 October).
         if (cmd.id ? b.id !== cmd.id : endOf(b) + ACCOUNT_AFTER_MS > now) return;
         var coaching = accountOf(state, b.id), status = settlement(state, b);
         if (coaching && !cmd.playerId && b.split !== 'yes' && !leadOf(state, b) && status.state !== 'settled' && status.state !== 'pending') {
           var mainTab = tabOf(state, b.tabId);
-          if (!mainTab || (mainTab.status === 'open' && !playing(state, mainTab.id))) {
+          if (!mainTab || (mainTab.status === 'open' && !playing(state, mainTab.id))) one(function () {
             ensureMain(state, b, now, id + '-' + b.id);
             sync(state, b, now, id + '-' + b.id);
             var open1 = tabOf(state, b.tabId);
             ArenaLifecycle.execute(state, { type: 'SETTLE_REVIEW', tabId: open1.id, settlement: 'credit', discountType: 'none', discountValue: 0, amountPaise: 0, method: 'cash', accountId: coaching.accountId, unpaidItems: goodsOf(state, open1.id) }, actor, now, id + '-due-' + b.id);
             posted++;
-          }
+          });
         }
         players(state, b).forEach(function (p, k) {
           var mark = accountOf(state, p.id), t = tabOf(state, p.tabId);
           if (!mark || !t || t.status !== 'open' || playing(state, t.id) || !(state.Orders || []).some(function (o) { return o.tabId === t.id && o.status === 'active'; })) return;
           if (cmd.playerId && p.id !== cmd.playerId) return;
-          ArenaLifecycle.execute(state, { type: 'SETTLE_REVIEW', tabId: t.id, settlement: 'credit', discountType: 'none', discountValue: 0, amountPaise: 0, method: 'cash', accountId: mark.accountId, unpaidItems: goodsOf(state, t.id) }, actor, now, id + '-due-' + b.id + '-' + p.id);
-          posted++;
+          one(function () {
+            ArenaLifecycle.execute(state, { type: 'SETTLE_REVIEW', tabId: t.id, settlement: 'credit', discountType: 'none', discountValue: 0, amountPaise: 0, method: 'cash', accountId: mark.accountId, unpaidItems: goodsOf(state, t.id) }, actor, now, id + '-due-' + b.id + '-' + p.id);
+            posted++;
+          });
         });
       });
       // Asked by hand for one booking or player: nothing to move is said. Asked by a screen on its own, nothing to move is not an
@@ -8173,6 +8333,7 @@ var ArenaTurf = (function () {
       check(!!m5 && !m5.cancelledMs, 'That membership is no longer there.');
       var bill5 = m5.billId ? (state.Bills || []).find(function (x) { return x.id === m5.billId; }) : null;
       var detail5 = bill5 ? (state.BillDetails || []).find(function (d) { return d.id === bill5.id; }) : null;
+      check(!m5.billId || !!bill5, 'This membership’s bill is in the archive. Find it in Bills, choose Bring back to correct, then try again.');
       check(!!bill5 && !!detail5, 'Nothing was paid for this membership.');
       state.Corrections = state.Corrections || [];
       var undone5 = {};
@@ -8211,6 +8372,10 @@ var ArenaTurf = (function () {
       var mRow = (state.Settings || []).find(function (r) { return r.id === 'member-' + cmd.memberId; }), m4 = memberRow(state, cmd.memberId);
       check(!!m4, 'That membership is no longer there.');
       check(!m4.cancelledMs, 'This membership was already cancelled.');
+      check(!m4.billId || (state.Bills || []).some(function (x) { return x.id === m4.billId; }), 'This membership’s bill is in the archive. Find it in Bills, choose Bring back to correct, then try again.');
+      // Its unpaid bill moved onto another bill: cancelled here, it would still be collected there (found 15 December).
+      var carried4 = m4.billId ? ArenaCore.carryOf(state, m4.billId) : null;
+      check(!carried4, 'This membership’s unpaid bill was moved onto another bill. Take it off that bill first, then cancel.');
       var why4 = String(cmd.reason || '').trim().slice(0, 240) || 'Membership cancelled';
       var hoursAhead = (state.TurfBookings || []).filter(function (b) { return b.status === 'booked' && memberOf(b) === cmd.memberId && startOf(b) > now; });
       var kept4 = hoursAhead.filter(function (b) { return moneyMoved(state, b); });
@@ -8223,9 +8388,11 @@ var ArenaTurf = (function () {
           return;
         }
         turfLines(state, b.id).forEach(function (o) { voidLine(o, 'Membership cancelled'); });
-        var t4 = tabOf(state, b.tabId);
-        if (t4 && t4.status === 'open') t4.status = 'void';
+        // A bill another slot is paid on stays, for that slot (as TURF_CANCEL does; found 15 December).
+        var t4 = tabOf(state, b.tabId), mate4 = linked(state, b)[0];
+        if (t4 && t4.status === 'open' && !mate4) t4.status = 'void';
         b.status = 'cancelled'; b.reason = 'member:' + cmd.memberId + ' · ' + why4; b.updatedMs = now; b.revision = b.revision + 1;
+        if (mate4) sync(state, leadOf(state, mate4) || mate4, now, id + '-' + mate4.id);
       });
       var feeBill = m4.billId ? (state.Bills || []).find(function (x) { return x.id === m4.billId; }) : null, gaveBack = 0, offAccount = 0;
       state.Corrections = state.Corrections || [];
@@ -8363,11 +8530,16 @@ var ArenaTurf = (function () {
       // weeks still to be booked (owner, 16 November).
       var club6 = academy(state, cmd.academyId), first6 = row(state.TurfBookings, cmd.id);
       check(first6.status === 'booked' && !accountOf(state, first6.id), 'This booking is already on an account.');
+      // Its bill must still be open: one put to Pending a moment before on another screen kept the old charge while the booking took the
+      // academy's (found 15 December).
+      check(billOpen(state, first6) && !locked(state, first6), 'Settle or move this booking’s bill first.');
       check(!first6.tabId || !(state.Orders || []).some(function (o) { return o.tabId === first6.tabId && o.status === 'active' && o.category !== 'Turf'; }) && !(state.Payments || []).some(function (p) { var d = (state.BillDetails || []).find(function (x) { return x.id === p.billId; }); return d && d.tabId === first6.tabId; }), 'Settle or move this booking’s bill first.');
       var sid6 = seriesOf(first6), plan6 = sid6 ? seriesPlan(state, sid6) : null, phone6 = ((state.CreditDetails || []).find(function (d) { return d.id === club6.accountId; }) || {}).phone || first6.phone;
       var list6 = [first6].concat(plan6 ? seriesBookings(state, sid6).filter(function (b) { return b.id !== first6.id && b.dateKey > first6.dateKey && !b.tabId && !accountOf(state, b.id); }) : []);
       list6.forEach(function (b) {
-        b.customer = club6.name; b.phone = phone6; b.ratePaise = coachRate(state, club6, b.court); b.updatedMs = now; b.revision = Number(b.revision || 0) + 1;
+        // At the academy's own price: a discount given before goes (found 15 December: more than the coaching price, it left a charge below
+        // nothing, and the night's move to the account stopped at it).
+        b.customer = club6.name; b.phone = phone6; b.ratePaise = coachRate(state, club6, b.court); b.discountPaise = ''; b.updatedMs = now; b.revision = Number(b.revision || 0) + 1;
         markAccount(state, b.id, { accountId: club6.accountId, mode: 'coaching' }, now, id + '-' + b.id);
         if (b.tabId) sync(state, b, now, id + '-' + b.id);
       });
@@ -8739,7 +8911,7 @@ var ArenaTurf = (function () {
       booking.updatedMs = now; booking.revision = booking.revision + 1;
       var main = tabOf(state, booking.tabId);
       if (main && main.status === 'open') { main.customer = booking.customer; main.phone = booking.phone; }
-      if (booking.split === 'yes' && Number(booking.discountPaise) > groupFee(state, booking) && !locked(state, booking)) booking.discountPaise = groupFee(state, booking);
+      if (!locked(state, booking)) capDiscount(state, booking);
       sync(state, booking, now, id);
       return { bookingId: booking.id, message: 'Booking changed.' };
     }
@@ -8799,24 +8971,25 @@ var ArenaTurf = (function () {
         var lateHours = Array.isArray(cmd.hours) && cmd.hours.length ? cmd.hours.map(Number) : null;
         state.Settings = state.Settings || [];
         state.Settings.push({ id: 'lateCancel-' + id, value: JSON.stringify({ kind: strike, bookingId: booking.id, customer: booking.customer, phone: booking.phone || '', dateKey: booking.dateKey, court: booking.court,
-          start: lateHours ? Math.min.apply(null, lateHours) : Number(booking.startHour), end: lateHours ? Math.max.apply(null, lateHours) + 1 : Number(booking.startHour) + Number(booking.hours), at: now }) });
+          start: lateHours ? Math.min.apply(null, lateHours) : Number(booking.startHour), end: Math.min(lateHours ? Math.max.apply(null, lateHours) + 1 : Infinity, Number(booking.startHour) + Number(booking.hours)), at: now }) });
       }
       // Some hours of a long booking only (owner, 21 October): the hours kept stay on this booking and its bill; the hours
       // cancelled are taken off as their own booking (as when some hours are settled) and that booking is cancelled.
       if (Array.isArray(cmd.hours) && cmd.hours.length && cmd.hours.length < Number(booking.hours)) {
         var first = Number(booking.startHour), keep = [];
-        for (var hk = first; hk < first + Number(booking.hours); hk++) if (cmd.hours.map(Number).indexOf(hk) < 0) keep.push(hk);
+        for (var hk = first; hk < first + Number(booking.hours) - 1e-6; hk++) if (cmd.hours.map(Number).indexOf(hk) < 0) keep.push(hk);
         check(cmd.hours.every(function (x) { var n = Number(x); return n >= first && n < first + Number(booking.hours); }), 'Choose hours of this booking.');
         // A slot booked with others (owner, 22 October): hours at its start or end come off it; the slot keeps its place on the bill.
         if (linked(state, booking).length) {
-          check(keep[keep.length - 1] - keep[0] + 1 === keep.length, 'Cancel hours at the start or the end of this slot.');
+          var stay = hourRuns(booking, keep);
+          check(stay.length === 1, 'Cancel hours at the start or the end of this slot.');
           check(!locked(state, booking), 'This booking is already settled, so its hours cannot change.');
-          booking.startHour = keep[0]; booking.hours = keep.length; booking.updatedMs = now; booking.revision = booking.revision + 1;
+          booking.startHour = stay[0].start; booking.hours = stay[0].hours; capDiscount(state, booking); booking.updatedMs = now; booking.revision = booking.revision + 1;
           if (!holdOf(booking)) booking.confirmSent = '';
           sync(state, leadOf(state, booking) || booking, now, id);
           return { bookingId: booking.id, cancelledIds: [], cancelled: cmd.hours.length, message: cmd.hours.length + (cmd.hours.length === 1 ? ' hour' : ' hours') + ' cancelled; the rest stays booked.' };
         }
-        var apart = execute(state, { type: 'TURF_SEPARATE', id: booking.id, revision: booking.revision, hours: keep }, actor, now, id + '-apart');
+        var apart = execute(state, { type: 'TURF_SEPARATE', id: booking.id, revision: booking.revision, hours: keep, cancelling: true }, actor, now, id + '-apart');
         apart.laterIds.forEach(function (cid) {
           var gone = (state.TurfBookings || []).find(function (x) { return x.id === cid; });
           turfLines(state, gone.id).forEach(function (o) { voidLine(o, 'Booking cancelled'); });
@@ -8899,7 +9072,7 @@ var ArenaTurf = (function () {
       booking.court = cmd.keep;
       booking.ratePaise = club4 ? coachRate(state, club4, cmd.keep) : rateFor(state, cmd.keep);
       if (!holdOf(booking)) booking.confirmSent = '';
-      if (Number(booking.discountPaise) > feeOf(booking)) booking.discountPaise = feeOf(booking);
+      capDiscount(state, booking);
       booking.reason = (booking.reason ? booking.reason + ' · ' : '') + 'Half cancelled' + (cmd.reason ? ': ' + String(cmd.reason).trim().slice(0, 200) : '');
       booking.updatedMs = now; booking.revision = booking.revision + 1;
       sync(state, booking, now, id);
@@ -8909,13 +9082,17 @@ var ArenaTurf = (function () {
       // Paid together again after "Separately" (owner, 22 October): the same customer's other slots that day join this slot's bill;
       // their items and rentals come along (each keeping its court), and the turf is charged once per slot.
       check(Array.isArray(cmd.ids) && cmd.ids.length > 0 && cmd.ids.length <= 6, 'Choose the slots to pay together.');
-      check(booking.split !== 'yes' && !locked(state, booking) && !holdOf(booking) && !accountOf(state, booking.id), 'This slot cannot take others on its bill.');
+      // A slot shared among another slot's players has no fee of its own, so nothing joins it and it joins nothing (found 15 December: a
+      // slot joined to one was on nobody's bill).
+      check(booking.split !== 'yes' && !leadOf(state, booking) && !locked(state, booking) && !holdOf(booking) && !accountOf(state, booking.id), 'This slot cannot take others on its bill.');
       var joining = cmd.ids.map(function (oid) {
         var b = find(state, oid);
         check(b.id !== booking.id && b.dateKey === booking.dateKey && b.phone === booking.phone, 'Only the same customer’s slots that day can be paid together.');
-        check(b.split !== 'yes' && !locked(state, b) && !holdOf(b) && !accountOf(state, b.id), b.customer + '’s ' + rangeText(b) + ' is already settled, split or on hold.');
+        check(b.split !== 'yes' && !leadOf(state, b) && !locked(state, b) && !holdOf(b) && !accountOf(state, b.id), b.customer + '’s ' + rangeText(b) + ' is already settled, split or on hold.');
         return b;
       });
+      // A slot already paid together with one of them comes along.
+      joining.slice().forEach(function (b) { linked(state, b).forEach(function (x) { if (x.id !== booking.id && joining.indexOf(x) < 0) joining.push(x); }); });
       var bill = ensureMain(state, booking, now, id);
       joining.forEach(function (b) {
         var own = tabOf(state, b.tabId);
@@ -8940,13 +9117,12 @@ var ArenaTurf = (function () {
       check(booking.split !== 'yes' && !linked(state, booking).length, 'Separate hours on a one-payer booking of one slot.');
       check(!locked(state, booking) && !held(state, booking.tabId) && !heldOf(booking) && !accountOf(state, booking.id), 'This booking is already settled, paid ahead or on hold.');
       var from = Number(booking.startHour), all = [];
-      for (var hh = from; hh < from + Number(booking.hours); hh++) all.push(hh);
+      for (var hh = from; hh < from + Number(booking.hours) - 1e-6; hh++) all.push(hh);
       var pick = Array.isArray(cmd.hours) ? cmd.hours.map(Number) : [];
       check(pick.length > 0 && pick.length < all.length && new Set(pick).size === pick.length && pick.every(function (x) { return all.indexOf(x) >= 0; }), 'Choose some of the hours, not all.');
-      var runs = function (list) { var out = []; list.slice().sort(function (a, b) { return a - b; }).forEach(function (x) { var last = out[out.length - 1]; if (last && last.start + last.hours === x) last.hours++; else out.push({ start: x, hours: 1 }); }); return out; };
-      var now1 = runs(pick), later = runs(all.filter(function (x) { return pick.indexOf(x) < 0; }));
+      var now1 = hourRuns(booking, pick), later = hourRuns(booking, all.filter(function (x) { return pick.indexOf(x) < 0; }));
       var piece = function (run, n, tabId) {
-        var fresh = { id: id + '-part-' + n, dateKey: booking.dateKey, startHour: run.start, hours: run.hours, court: booking.court, sport: booking.sport, customer: booking.customer, phone: booking.phone, status: 'booked', confirmSent: booking.confirmSent, reason: '', createdMs: now, updatedMs: now, revision: 1, ratePaise: booking.ratePaise, tabId: tabId, split: '', discountPaise: 0 };
+        var fresh = { id: id + '-part-' + n, dateKey: booking.dateKey, startHour: run.start, hours: run.hours, court: booking.court, sport: booking.sport, customer: booking.customer, phone: booking.phone, status: 'booked', confirmSent: booking.confirmSent, reason: ArenaCore.isSpot(booking) ? 'spot' : '', createdMs: now, updatedMs: now, revision: 1, ratePaise: booking.ratePaise, tabId: tabId, split: '', discountPaise: 0 };
         state.TurfBookings.push(fresh);
         return fresh;
       };
@@ -8956,9 +9132,23 @@ var ArenaTurf = (function () {
       var rest = later.map(function (run, n) { return piece(run, 'later-' + n, laterTab); });
       // The hours chosen: this booking, and slots on its bill for any not next to them.
       booking.startHour = now1[0].start; booking.hours = now1[0].hours; booking.updatedMs = now; booking.revision = booking.revision + 1;
-      if (now1.length > 1) { var main2 = ensureMain(state, booking, now, id); now1.slice(1).forEach(function (run, n) { piece(run, 'now-' + n, main2.id); }); }
+      // A discount more than the hours kept here come to goes on to the hours left.
+      var over = capDiscount(state, booking);
+      rest.forEach(function (b) { b.discountPaise = over; over = capDiscount(state, b); });
+      var also = [];
+      if (now1.length > 1) { var main2 = ensureMain(state, booking, now, id); now1.slice(1).forEach(function (run, n) { also.push(piece(run, 'now-' + n, main2.id)); }); }
+      // Rackets rented by the hour are kept for the other hours too, each hour's on the bill it is paid on (found 15 December: the later hours'
+      // were charged to nobody).
+      (state.Orders || []).filter(function (o) { return o.status === 'active' && o.category === 'Rentals' && meta(o).bookingId === booking.id && meta(o).hourPaise; }).forEach(function (o, k) {
+        // Hours about to be cancelled rent nothing.
+        also.concat(cmd.cancelling === true ? [] : rest).forEach(function (b, n) {
+          var unit = rentFor({ perHour: true, pricePaise: Number(meta(o).hourPaise) }, b), bill = ensureMain(state, b, now, id + '-rent-' + n);
+          state.Orders.push(Object.assign({}, o, { id: id + '-rent-' + k + '-' + n, tabId: bill.id, unitPricePaise: unit, totalPaise: unit * Number(o.quantity), createdMs: now, revision: 1, ratesJson: JSON.stringify(Object.assign({}, meta(o), { bookingId: b.id })) }));
+        });
+      });
       sync(state, booking, now, id);
       if (laterTab) sync(state, rest[0], now, id + '-later');
+      else rest.forEach(function (b, n) { if (b.tabId) sync(state, b, now, id + '-later-' + n); });
       return { bookingId: booking.id, laterIds: rest.map(function (b) { return b.id; }), message: 'Separated: ' + pick.length + (pick.length === 1 ? ' hour' : ' hours') + ' to settle now; the rest on their own bill.' };
     }
     if (cmd.type === 'TURF_ADVANCE') {
@@ -9042,6 +9232,9 @@ var ArenaTurf = (function () {
       } else {
         check(booking.split === 'yes', 'This booking has one payer already.');
         check(!locked(state, booking), 'Turf shares are fixed once someone has paid.');
+        // Its own bill carried to a later booking or settled: nowhere for the turf to go back to (found 15 December: the shares were lost).
+        var ownBill = tabOf(state, booking.tabId);
+        check(!ownBill || ownBill.status === 'open', 'This booking’s bill is already closed. Collect from the players.');
         check(!players(state, booking).some(function (p) { return itemsOn(state, p.tabId); }), 'Some players have items. Move or remove them first.');
         players(state, booking).forEach(function (p) { p.status = 'removed'; p.revision++; var t = tabOf(state, p.tabId); if (t && t.status === 'open') t.status = 'void'; });
         // Items bought for a group go back on the booking's own bill.
@@ -9057,9 +9250,12 @@ var ArenaTurf = (function () {
       var bought2 = row(state.Orders, cmd.orderId), info = meta(bought2);
       check(bought2.status === 'shared' && info.bookingId === booking.id, 'This item is not shared on this booking.');
       check(!info.fixed && !locked(state, booking), 'Shared items are fixed once someone has paid.');
-      if (cmd.remove === true) { bought2.status = 'void'; bought2.reason = 'Removed'; }
+      // The stock moves with it, as with any other item (found 15 December: a shared drink taken off never came back on the shelf).
+      var shelf = function (change) { if (bought2.productId) { if (change > 0) ArenaSales.takeStock(state, bought2.productId, change, actor, now, id); else ArenaSales.returnStock(state, bought2.productId, -change, bought2.createdMs); } };
+      if (cmd.remove === true) { shelf(-Number(bought2.quantity)); bought2.status = 'void'; bought2.reason = 'Removed'; }
       else if (cmd.quantity != null) {
         check(Number.isInteger(cmd.quantity) && cmd.quantity >= 1 && cmd.quantity <= 999, 'Invalid quantity.');
+        shelf(cmd.quantity - Number(bought2.quantity));
         bought2.quantity = cmd.quantity; bought2.totalPaise = bought2.unitPricePaise * cmd.quantity;
       } else {
         var taker = row(state.TurfPlayers, cmd.playerId), takerTab = tabOf(state, taker.tabId);
@@ -9216,7 +9412,7 @@ var ArenaTurf = (function () {
     // An academy playing a match is one player, at its match rate, on its account.
     var club4 = cmd.academyId ? academy(state, cmd.academyId) : null;
     if (club4) check(!players(state, booking).some(function (p) { var m = accountOf(state, p.id); return m && m.accountId === club4.accountId; }), club4.name + ' is already playing in this booking.');
-    var joining = { id: id, bookingId: booking.id, name: club4 ? club4.name : playerName(cmd.name, 'Player ' + ((state.TurfPlayers || []).filter(function (p) { return p.bookingId === booking.id; }).length + 1)), team: team(cmd.team), tabId: '', status: 'active', movedTo: '', createdMs: now, revision: 1 };
+    var joining = { id: id, bookingId: booking.id, name: club4 ? club4.name : playerName(cmd.name, nextPlayer(state, booking)), team: team(cmd.team), tabId: '', status: 'active', movedTo: '', createdMs: now, revision: 1 };
     if (club4) markAccount(state, id, { accountId: club4.accountId, mode: 'match' }, now, id + '-account');
     joining.tabId = playerTab(state, booking, joining, now, id).id;
     var fixed = locked(state, booking);
@@ -9286,7 +9482,10 @@ var ArenaTurf = (function () {
   function live(state, now, owedTabs) {
     var from = dateKeyOf(now - DAY_MS), owedBooking = {};
     if (owedTabs) (state.TurfPlayers || []).forEach(function (p) { if (owedTabs[p.tabId]) owedBooking[p.bookingId] = true; });
-    return booked(state).filter(function (b) { return b.dateKey >= from || (!!owedTabs && (!!owedTabs[b.tabId] || !!owedBooking[b.id])); });
+    var all = booked(state), shown = all.filter(function (b) { return b.dateKey >= from || (!!owedTabs && (!!owedTabs[b.tabId] || !!owedBooking[b.id])); }), bills = {};
+    // And a slot of an earlier day on one bill with a slot shown: its price is part of what that slot's players share (found 15 December).
+    shown.forEach(function (b) { if (b.tabId) bills[b.tabId] = true; });
+    return all.filter(function (b) { return shown.indexOf(b) >= 0 || !!b.tabId && bills[b.tabId] === true; });
   }
   function livePlayers(state, now, owedTabs) {
     var ids = {};
@@ -9350,7 +9549,7 @@ var ArenaTurf = (function () {
   }
   return {
     handles: function (type) { return types.indexOf(type) >= 0; }, execute: execute, live: live, pendingFor: pendingFor, setPendingFor: setPendingFor, carryPendingFor: carryPendingFor, coachingTab: coachingTab, livePlayers: livePlayers, settlement: settlement, range: range, day: day, importRows: importRows, exportRows: exportRows,
-    memberOf: memberOf, memberPlan: memberPlan, memberRow: memberRow, memberCanTake: memberCanTake, memberHome: memberHome, carryBack: carryBack, accountOf: accountOf, untilOf: untilOf, clash: clash, meet: meet, rentalOf: rentalOf, hoursOf: hoursOf, courtOf: courtOf, linked: linked, holdOf: holdOf, maybeOf: maybeOf, dateKeyOf: dateKeyOf, feeOf: feeOf, rateFor: rateFor, locked: locked, meta: meta, COURTS: COURTS, SPORTS: SPORTS, OPEN_HOUR: OPEN_HOUR, CLOSE_HOUR: CLOSE_HOUR
+    memberOf: memberOf, academies: academies, memberPlan: memberPlan, memberRow: memberRow, memberBills: memberBills, memberCanTake: memberCanTake, memberHome: memberHome, carryBack: carryBack, accountOf: accountOf, nextPlayer: nextPlayer, untilOf: untilOf, clash: clash, meet: meet, rentalOf: rentalOf, hoursOf: hoursOf, courtOf: courtOf, linked: linked, holdOf: holdOf, maybeOf: maybeOf, dateKeyOf: dateKeyOf, feeOf: feeOf, rateFor: rateFor, locked: locked, meta: meta, COURTS: COURTS, SPORTS: SPORTS, OPEN_HOUR: OPEN_HOUR, CLOSE_HOUR: CLOSE_HOUR
   };
 })();
 
@@ -9440,6 +9639,11 @@ var ArenaArchive = (function () {
     var onCredit = {}, carriedBill = {}, carriedTab = {}, carriedBooking = {}, billsOfTab = {};
     (state.CreditTransfers || []).forEach(function (t) { onCredit[t.billId] = true; });
     (state.Carries || []).forEach(function (c) { carriedBill[c.billId] = true; carriedTab[c.tabId] = true; carriedBooking[c.bookingId] = true; });
+    // And the bill a moved balance's line is on now (moved on with the bill it was put on), standing or taken back: without the line the
+    // unpaid bill would read as moved for ever and leave the Pending list (found 15 December).
+    var carryLine = {};
+    (state.Carries || []).forEach(function (c) { if (c.orderId) carryLine[c.orderId] = true; });
+    (state.Orders || []).forEach(function (o) { if (carryLine[o.id]) carriedTab[o.tabId] = true; });
     (state.BillDetails || []).forEach(function (d) { (billsOfTab[d.tabId] = billsOfTab[d.tabId] || []).push(d); });
     // (A settled visit keeps its "review" marker; a review still in progress is on an open visit, which stays, and every visit
     // tied to it stays with it through the links below.)
@@ -9448,12 +9652,13 @@ var ArenaArchive = (function () {
     (state.Segments || []).forEach(function (g) { if (g.status === 'active') playing[g.tabId] = true; });
     // A visit can leave when it is closed (or merged into another bill), older than the cutoff, and every bill on it is
     // paid in full or voided, not on credit and not carried to a later booking.
-    var C = {};
+    // The bill of a membership still running stays, so it can be cancelled or put right with its money (found 15 December).
+    var C = {}, membership = typeof ArenaTurf !== 'undefined' ? ArenaTurf.memberBills(state, cutKey) : {};
     (state.Tabs || []).forEach(function (t) {
       if (t.status === 'open' || !(Number(t.createdMs) < cutoffMs) || heldOn[t.id] || playing[t.id] || carriedTab[t.id]) return;
       var ok = (billsOfTab[t.id] || []).every(function (d) {
         var b = bills[d.id];
-        return b && Number(d.createdMs) < cutoffMs && !onCredit[b.id] && !carriedBill[b.id] && (Number(b.paidPaise) >= Number(b.totalPaise) || ArenaCore.isVoidedBill(state, b.id));
+        return b && !membership[b.id] && Number(d.createdMs) < cutoffMs && !onCredit[b.id] && !carriedBill[b.id] && (Number(b.paidPaise) >= Number(b.totalPaise) || ArenaCore.isVoidedBill(state, b.id));
       });
       if (ok) C[t.id] = true;
     });
@@ -12433,9 +12638,28 @@ function clockPick(ms, name, dayText) {
 }
 
 // A three-dot menu of corrections, kept away from the main actions.
+// While a card's ⋮ is open, a save from another device does not redraw the page under it and take the menu away (found 15 December); the page
+// is drawn as soon as the menu closes, or after this long at the most.
+const MENU_HOLD_MS = 20000;
+let openMenu = null;
+function menuHolds(draw) {
+  if (!openMenu || !openMenu.wrap.isConnected || openMenu.wrap.closest('dialog') || Date.now() - openMenu.at > MENU_HOLD_MS) return false;
+  const held = openMenu;
+  if (!held.draw) setTimeout(() => { if (openMenu === held) draw(); }, MENU_HOLD_MS + 100 - (Date.now() - held.at));
+  openMenu.draw = draw;
+  return true;
+}
 function menu(items, label = 'More') {
   const list = h('div', { class: 'menu-list', hidden: true });
-  const close = () => { list.hidden = true; toggle.setAttribute('aria-expanded', 'false'); document.removeEventListener('click', outside, true); };
+  const close = () => {
+    list.hidden = true;
+    toggle.setAttribute('aria-expanded', 'false');
+    document.removeEventListener('click', outside, true);
+    const held = openMenu && openMenu.wrap === wrap ? openMenu.draw : null;
+    if (openMenu && openMenu.wrap === wrap) openMenu = null;
+    // After what was tapped has been done.
+    if (held) setTimeout(held, 0);
+  };
   const outside = e => { if (!wrap.contains(e.target)) close(); };
   for (const [text, run, danger, glyphName] of items) list.append(h('button', { type: 'button', class: danger ? 'danger' : '', onclick: () => { close(); run(); } }, glyphName ? icon(glyphName) : null, h('span', { text })));
   // Opened upward when the room below, inside a sheet above its foot or in the window, is too small (owner, 1 November: Reverse
@@ -12446,7 +12670,14 @@ function menu(items, label = 'More') {
     const floor = foot && foot.offsetHeight ? foot.getBoundingClientRect().top : innerHeight;
     if (at.bottom + 6 + list.offsetHeight > floor - 8 && at.top - 6 - list.offsetHeight > 8) list.classList.add('up');
   };
-  const toggle = h('button', { type: 'button', class: 'icon-btn', 'aria-label': label, title: label, 'aria-haspopup': 'menu', onclick: () => { list.hidden = !list.hidden; toggle.setAttribute('aria-expanded', String(!list.hidden)); if (!list.hidden) { place(); document.addEventListener('click', outside, true); } } }, icon('dots'));
+  const toggle = h('button', { type: 'button', class: 'icon-btn', 'aria-label': label, title: label, 'aria-haspopup': 'menu', onclick: () => {
+    if (!list.hidden) return close();
+    list.hidden = false;
+    toggle.setAttribute('aria-expanded', 'true');
+    openMenu = { wrap, at: Date.now(), draw: null };
+    place();
+    document.addEventListener('click', outside, true);
+  } }, icon('dots'));
   const wrap = h('div', 'menu', toggle, list);
   return wrap;
 }
@@ -16495,14 +16726,16 @@ function sideReport(s, side) {
   const gamesBy = of('Gaming floor').by || {}, gamesKnown = floorGames().reduce((n, k) => n + (gamesBy[k] || 0), 0);
   const mixParts = (floorSide ? [
     ...floorGames().map(k => ({ name: REPORT_PARTS[k].label, color: 'var(--part-' + REPORT_PARTS[k].tone + ')', value: gamesBy[k] || 0 })),
-    { name: 'Other games', tone: 'k-member', value: sumBy(of('Gaming floor')) - gamesKnown - (gamesBy.rentals || 0) },
-    { name: 'Turf', tone: 'k-court', value: sumBy(of('Turf')) - ((of('Turf').by || {}).rentals || 0) },
+    { name: 'Other games', tone: 'k-member', value: sumBy(of('Gaming floor')) - gamesKnown - (gamesBy.rentals || 0) - (gamesBy.account || 0) },
+    { name: 'Turf', tone: 'k-court', value: sumBy(of('Turf')) - ((of('Turf').by || {}).rentals || 0) - ((of('Turf').by || {}).account || 0) },
+    { name: 'Opening credit', color: 'var(--part-credit)', value: byAll('account') },
     { name: 'Rentals', tone: 'k-rentals', value: byAll('rentals') },
     { name: 'Snacks & drinks', tone: 'k-shared', value: sumBy(of('Snacks & drinks')) }
-  ].filter(x => (x.name !== 'Rentals' && x.name !== 'Other games') || x.value) : [
+  ].filter(x => !['Rentals', 'Other games', 'Opening credit'].includes(x.name) || x.value) : [
     { name: 'Court', tone: 'k-court', value: byAll('court') },
     { name: 'Memberships', tone: 'k-member', value: byAll('membership') },
     { name: 'Rentals', tone: 'k-rentals', value: byAll('rentals') },
+    ...(byAll('account') ? [{ name: 'Opening credit', color: 'var(--part-credit)', value: byAll('account') }] : []),
     { name: 'Snacks & drinks', tone: 'k-shared', value: sumBy(of('Snacks & drinks')) }
   ]).map(x => ({ ...x, shown: money(x.value) }));
   const mixTotal = mixParts.reduce((n, x) => n + x.value, 0), svg = svgEl('svg', { viewBox: '0 0 120 120', class: 'cd-ring', role: 'img', 'aria-label': 'Revenue mix: ' + mixParts.map(x => x.name + ' ' + x.shown).join(', ') });
@@ -18202,7 +18435,7 @@ function pendingReminderText(name, amountPaise, what, detail = []) {
   return lines.join('\n');
 }
 function pendingRows() {
-  const voided = new Set(state.Corrections.filter(c => c.kind === 'bill_void').map(c => c.targetId)), onCredit = new Set(state.CreditTransfers.map(t => t.billId)), carried = new Set((state.Carries || []).filter(c => ArenaCore.carryOf(state, c.billId)).map(c => c.billId));
+  const voided = cancelledBills(), onCredit = new Set(state.CreditTransfers.map(t => t.billId)), carried = new Set((state.Carries || []).filter(c => ArenaCore.carryOf(state, c.billId)).map(c => c.billId));
   const rows = [], byBooking = new Map();
   for (const bill of state.Bills) {
     if (bill.totalPaise <= bill.paidPaise || voided.has(bill.id) || onCredit.has(bill.id) || carried.has(bill.id)) continue;
@@ -18314,7 +18547,7 @@ function pendingHeldBy(billId) {
 }
 // What a reservation brings with it: its held bills still pending, and how much.
 function pendingHeldFor(r) {
-  const voided = new Set(state.Corrections.filter(c => c.kind === 'bill_void').map(c => c.targetId)), onCredit = new Set(state.CreditTransfers.map(t => t.billId)), carried = new Set((state.Carries || []).filter(c => ArenaCore.carryOf(state, c.billId)).map(c => c.billId));
+  const voided = cancelledBills(), onCredit = new Set(state.CreditTransfers.map(t => t.billId)), carried = new Set((state.Carries || []).filter(c => ArenaCore.carryOf(state, c.billId)).map(c => c.billId));
   const bills = ArenaTurf.pendingFor(state, r.id).map(id => state.Bills.find(x => x.id === id)).filter(x => x && x.totalPaise > x.paidPaise && !voided.has(x.id) && !onCredit.has(x.id) && !carried.has(x.id));
   return { bills, owed: bills.reduce((n, x) => n + x.totalPaise - x.paidPaise, 0) };
 }
@@ -18696,6 +18929,8 @@ let creditTab = 'credit', creditKind = 'academies';
 const openBreakdowns = new Set();
 // An academy's account or a member's: listed under Memberships & academies, never with ordinary credit.
 const coachingAccount = id => turfAcademies().some(a => a.accountId === id) || (state.Settings || []).some(r => r.id === 'accountKind-' + id && r.value === 'membership');
+// Bills with nothing to collect: voided, or a cancelled membership's (found 15 December: one left pending stayed on the Pending list).
+const cancelledBills = () => new Set([...state.Corrections.filter(c => c.kind === 'bill_void').map(c => c.targetId), ...(state.Settings || []).filter(r => String(r.id).startsWith('member-')).map(r => { try { const m = JSON.parse(r.value); return m && m.cancelledMs ? m.billId : ''; } catch (e) { return ''; } }).filter(Boolean)]);
 // A membership cancelled before anything was paid on its account (owner, 14 December: "what the fuck is this", the cancelled 6pm
 // membership listed at ₹9,600 with Membership cancelled −₹9,600 against it): its bill and the line that took it off, which come to
 // nothing, are left out wherever the account is listed; the membership's own record keeps them.
@@ -21212,7 +21447,7 @@ function turfPlayerSheet(b, p, team) {
     onClose: () => turfDetailSheet(b.id),
     build(ui) {
       // The name is optional: without one the player is numbered (Player 3).
-      name = name || textInput({ value: p ? p.name : '', placeholder: 'Player ' + (turfPlayersOf(b).length + 1), 'aria-label': 'Player name', data: { field: 'player-name' } });
+      name = name || textInput({ value: p ? p.name : '', placeholder: ArenaTurf.nextPlayer(state, b), 'aria-label': 'Player name', data: { field: 'player-name' } });
       choice = choice || segmented([['A', 'Team A'], ['B', 'Team B']], team || 'A', () => { if (!p) ui.redraw(); name.focus(); });
       ui.body.append(field('Name (optional)', name), h('div', 'field', h('span', { text: 'Team' }), choice.node));
       // An academy (Settings) plays as one player, at its match rate, on its account.
@@ -21276,9 +21511,15 @@ function turfSeparable(b) {
   const main = b.tabId ? tabOf(b.tabId) : null, status = turfStatusOf(b.id);
   return b.split !== 'yes' && Number(b.hours) >= 2 && !status.locked && (!main || main.status === 'open') && !turfLinkedOf(b).length && !turfHeld(b) && !turfAccountOf(b.id) && !(main && (state.Advances || []).some(x => x.tabId === main.id && x.status === 'held'));
 }
+// A booking's hours one by one, the last only as long as the booking runs (2½ hours end in a half hour).
+function turfHoursOf(b) {
+  const hours = [], end = Number(b.startHour) + Number(b.hours);
+  for (let hour = Number(b.startHour); hour < end - 1e-6; hour++) hours.push(hour);
+  const until = hour => Math.min(hour + 1, end), long = list => list.reduce((n, hour) => n + until(hour) - hour, 0);
+  return { hours, until, text: hour => hourSpan(hour, until(hour)), words: list => inWords(Math.round(long(list) * 60)), cost: list => turfFee({ ...b, hours: long(list) }) };
+}
 function turfSeparateSheet(b) {
-  const hours = [], picked = new Set();
-  for (let hour = Number(b.startHour); hour < Number(b.startHour) + Number(b.hours); hour++) hours.push(hour);
+  const each = turfHoursOf(b), hours = each.hours, picked = new Set();
   openSheet({
     title: 'Settle some hours',
     sub: b.customer + ' · ' + turfRange(b),
@@ -21287,12 +21528,12 @@ function turfSeparateSheet(b) {
     build(ui) {
       ui.body.append(h('div', 'field', h('span', { text: 'Hours to settle now' }),
         h('div', { class: 'chips', data: { field: 'separate-hours' } }, hours.map(hour => h('button', { type: 'button', class: 'chip', 'aria-pressed': String(picked.has(hour)), data: { hour: String(hour) },
-          onclick: () => { if (picked.has(hour)) picked.delete(hour); else picked.add(hour); ui.redraw(); } }, turfChipText(hour))))));
+          onclick: () => { if (picked.has(hour)) picked.delete(hour); else picked.add(hour); ui.redraw(); } }, each.text(hour))))));
       const left = hours.filter(hour => !picked.has(hour));
       if (picked.size && left.length) ui.body.append(h('div', 'summary',
-        h('div', 'kv', h('span', { text: 'Now · ' + picked.size + (picked.size === 1 ? ' hour' : ' hours') }), h('b', { text: money(picked.size * Number(b.ratePaise)) })),
-        h('div', 'kv', h('span', { text: 'Later, on its own bill · ' + left.map(turfChipText).join(', ') }), h('b', { text: money(left.length * Number(b.ratePaise)) }))));
-      ui.primary(!picked.size ? 'Choose the hours' : !left.length ? 'Leave at least one hour for later' : 'Settle ' + picked.size + (picked.size === 1 ? ' hour' : ' hours') + ' now', !picked.size || !left.length);
+        h('div', 'kv', h('span', { text: 'Now · ' + each.words([...picked]) }), h('b', { text: money(each.cost([...picked])) })),
+        h('div', 'kv', h('span', { text: 'Later, on its own bill · ' + left.map(each.text).join(', ') }), h('b', { text: money(each.cost(left)) }))));
+      ui.primary(!picked.size ? 'Choose the hours' : !left.length ? 'Leave at least one hour for later' : 'Settle ' + each.words([...picked]) + ' now', !picked.size || !left.length);
     },
     command: () => ({ type: 'TURF_SEPARATE', id: b.id, revision: b.revision, hours: [...picked] }),
     then() { turfDetailSheet(b.id); }
@@ -21513,7 +21754,7 @@ function turfCancelSheet(b, back) {
   // A long booking: the whole booking, or only the hours tapped (owner, 21 October); one booked with others, hours at its start or
   // end (owner, 22 October).
   const edgeOnly = !turfSeparable(b) && Number(b.hours) > 1 && together.length > 1 && !turfStatusOf(b.id).locked;
-  const byHour = turfSeparable(b) || edgeOnly, hours = [], picked = new Set();
+  const byHour = turfSeparable(b) || edgeOnly, each = turfHoursOf(b), hours = each.hours, picked = new Set();
   // A whole court booked: half of it can be let go, keeping the other half (owner, 22 October).
   const halves = courtInfo(b.court).takes.length > 1 && !turfStatusOf(b.id).locked ? courtInfo(b.court).takes : [];
   let keepHalf = halves[0], chosenSlots = new Set();
@@ -21522,7 +21763,6 @@ function turfCancelSheet(b, back) {
   const series = turfSeriesOf(b), ahead = series ? (state.TurfBookings || []).filter(x => x.status === 'booked' && turfSeriesOf(x) === series && x.dateKey >= dayKey(nowMs())).sort((x, y) => x.dateKey.localeCompare(y.dateKey) || Number(x.startHour) - Number(y.startHour)) : [];
   const weeks = ahead.filter(x => x.dateKey >= b.dateKey), chosenWeeks = new Set();
   let what = 'one';
-  for (let hour = Number(b.startHour); hour < Number(b.startHour) + Number(b.hours); hour++) hours.push(hour);
   let reason, message = null, all = false, some = false, late = false, lateCount = 0, lateTotal = 0, noShow = false, missedCount = 0, cancelled = [];
   // From the booking's time: cancel normally, or tick No-show (owner, 8 November: "just like cancellation, give an option either to
   // cancel normally or tick no show").
@@ -21548,7 +21788,7 @@ function turfCancelSheet(b, back) {
           onclick: () => { if (chosenWeeks.has(x.id)) chosenWeeks.delete(x.id); else chosenWeeks.add(x.id); ui.redraw(); } }, turfDayName(x.dateKey) + ' · ' + turfRange(x))))));
         if (what === 'from') ui.body.append(h('p', { class: 'muted', data: { cancelFrom: '1' }, text: weeks.length + (weeks.length === 1 ? ' booking' : ' bookings') + ' from ' + turfDayName(b.dateKey) + (turfSeriesPlan(series) && turfSeriesPlan(series).forever ? '; the weekly booking stops.' : '.') }));
         if (some) ui.body.append(h('div', 'field', h('span', { text: 'Hours to cancel' }), h('div', { class: 'chips', data: { field: 'cancel-hours' } }, hours.map(hour => h('button', { type: 'button', class: 'chip', 'aria-pressed': String(picked.has(hour)), data: { hour: String(hour) },
-          onclick: () => { if (picked.has(hour)) picked.delete(hour); else picked.add(hour); ui.redraw(); } }, turfChipText(hour))))));
+          onclick: () => { if (picked.has(hour)) picked.delete(hour); else picked.add(hour); ui.redraw(); } }, each.text(hour))))));
       }
       // Half court: which half stays booked.
       if (halves.length && !all && what !== 'pick') {
@@ -21569,14 +21809,14 @@ function turfCancelSheet(b, back) {
       }
       const part = some && picked.size && picked.size < hours.length;
       // Hours of a slot booked with others come off its start or end only.
-      const keptHours = hours.filter(x => !picked.has(x)), edgeOk = !edgeOnly || turfSeparable(b) || !part || keptHours[keptHours.length - 1] - keptHours[0] + 1 === keptHours.length;
+      const keptHours = hours.filter(x => !picked.has(x)), edgeOk = !edgeOnly || turfSeparable(b) || !part || Math.abs(keptHours[keptHours.length - 1] - keptHours[0] + 1 - keptHours.length) < 1e-6;
       if (some && edgeOnly && !turfSeparable(b) && !edgeOk) ui.body.append(h('p', { class: 'muted', text: 'Cancel hours at the start or the end of this slot.' }));
       if (what === 'pick') ui.primary(chosenSlots.size ? 'Cancel ' + chosenSlots.size + (chosenSlots.size === 1 ? ' Slot' : ' Slots') : 'Choose the slots', !chosenSlots.size);
       else if (what === 'half') ui.primary('Keep ' + courtLabel(keepHalf) + ' only');
       else if (!edgeOk) ui.primary('Choose hours at the start or end', true);
       else if (what === 'dates') ui.primary(chosenWeeks.size ? 'Cancel ' + chosenWeeks.size + (chosenWeeks.size === 1 ? ' Booking' : ' Bookings') : 'Choose the dates', !chosenWeeks.size);
       else if (what === 'from') ui.primary('Cancel ' + weeks.length + (weeks.length === 1 ? ' Booking' : ' Bookings'));
-      else ui.primary(noShow ? 'Mark No-show' : some && !picked.size ? 'Choose the hours' : part ? 'Cancel ' + picked.size + (picked.size === 1 ? ' Hour' : ' Hours') : all ? 'Cancel ' + together.length + ' Slots' : 'Cancel Booking', some && !picked.size);
+      else ui.primary(noShow ? 'Mark No-show' : some && !picked.size ? 'Choose the hours' : part ? 'Cancel ' + each.words([...picked]).replace(/hour/, 'Hour') : all ? 'Cancel ' + together.length + ' Slots' : 'Cancel Booking', some && !picked.size);
     },
     command() {
       // Ticked last-moment, the customer always gets the short-notice message for this count (owner, 6 November).
@@ -21611,8 +21851,8 @@ function turfCancelSheet(b, back) {
       // Named from the hours tapped, as runs ("6 AM – 8 AM"): a cancelled booking is no longer on this screen.
       else if (result && result.cancelledIds) for (const hour of [...picked].sort((x, y) => x - y)) {
         const last = cancelled[cancelled.length - 1];
-        if (last && Number(last.startHour) + Number(last.hours) === hour) last.hours++;
-        else cancelled.push({ ...b, startHour: hour, hours: 1 });
+        if (last && Math.abs(Number(last.startHour) + Number(last.hours) - hour) < 1e-6) last.hours += each.until(hour) - hour;
+        else cancelled.push({ ...b, startHour: hour, hours: each.until(hour) - hour });
       }
       const gone = cancelled.length ? cancelled : all ? together : [b];
       if (message) message.send(turfPhone(b), lateCount ? turfLateMessage(gone, lateCount, lateTotal) : turfMessage(gone[0], true, null, gone.length > 1 ? gone : null));
@@ -21798,7 +22038,7 @@ function turfSwitchBox(anchor, b) {
 // Spot booking (owner, 14 November: "say now its 6:10 … people might come now ask to play from 6:15-7:00"): the court, the name
 // and the mobile (both optional), From and To typed as a bowling booking's time; a booking those minutes would run into is
 // warned of, and Book anyway goes ahead. The card then says Spot booking (TURF_SPOT, reason 'spot').
-const turfSpot = b => b.reason === 'spot';
+const turfSpot = b => ArenaCore.isSpot(b);
 // Hours with a spot booking's minutes in them, short (owner, 14 November): "4", or "4h 25m".
 function bookedHoursText(hours) {
   const all = Math.round(Number(hours) * 60), whole = Math.floor(all / 60), mins = all % 60;
@@ -22789,7 +23029,7 @@ function render() {
     reportLocked = 'Reports PIN needed.';
     reportCache = { key: '', data: null };
   }
-  if (!state) return;
+  if (!state || menuHolds(render)) return;
   $('payQr').hidden = !payQrOn();
   const section = PAGES[page] || floorPage, scroll = $('main').scrollTop;
   $('pageTitle').replaceChildren(...titleParts(section.title, sectionText(section.accent)));
@@ -22958,7 +23198,7 @@ function watchArrivals() {
 // A release while this page is open (owner, 1 November: a counter screen open since before 29 October ran the old app, its
 // saves stuck behind one another until it was refreshed): the page reloads itself into the new one, once nothing is waiting
 // to be saved and no sheet is open, and once for each release (a page and a server released a minute apart never loop).
-const APP_BUILD = "1fbc2d9d229c";
+const APP_BUILD = "9a0ebec3ecb5";
 let reloadFetching = false, reloadAskedAt = 0;
 // A system added to the branch (Branch.gs units) joins the floor once (owner, 11 November: PS5 9). Sent only to a server of this
 // page's own build, so a page published a few minutes before its server never asks for what that server cannot do yet.
