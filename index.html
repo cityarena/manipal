@@ -4407,6 +4407,9 @@ var ArenaLifecycle=(function(){
   if(selected.length===1)return underGroup(group,selected[0].controller?playerName(selected[0]):selected[0].player);
   return underGroup(group||selected[0].player,selected.length+(selected[0].controller?' controllers':' sessions'));
  }
+ // An item no longer any game's keeps its row, emptied: a row is never removed, the Sheet refuses a save with one fewer (owner,
+ // 15 December: a pool game collected without the item bought during it could not be saved, and held the counter's PC).
+ function noGame(s,orderId){(s.OrderOwners||[]).forEach(function(w){if(w.id===orderId)w.segmentId='';});}
  // The items on a table's bill that were bought during the given games (ADD_ITEMS names the game being played).
  function gameOrders(s,tabId,games){var ids=games.map(function(g){return g.id;}),owned=(s.OrderOwners||[]).filter(function(w){return ids.indexOf(w.segmentId)>=0;}).map(function(w){return w.id;});return (s.Orders||[]).filter(function(o){return o.tabId===tabId&&o.status==='active'&&owned.indexOf(o.id)>=0;});}
  function party(s,g,players,now,origin,mode){s.TableParties=s.TableParties||[];s.TableParties.push({id:g.id,segmentId:g.id,players:count(players),originalTabId:origin||g.tabId,purchaser:row(s.Tabs,g.tabId).customer,mode:mode||'new',createdMs:now});}
@@ -4655,7 +4658,7 @@ var ArenaLifecycle=(function(){
    var own=newTab(s,id+'-items',it.customer,it.phone,now,'individual');
    taking.forEach(function(o){o.tabId=own.id;});
    timers.forEach(function(g){g.tabId=own.id;(s.Endings||[]).forEach(function(e){if(e.segmentId===g.id&&(e.status==='shared'||e.status==='review'))e.status='paid';});});
-   s.OrderOwners=(s.OrderOwners||[]).filter(function(w){return !taking.some(function(o){return o.id===w.id;});});
+   taking.forEach(function(o){noGame(s,o.id);});
    var paidItems=execute(s,{type:'SETTLE_REVIEW',tabId:own.id,settlement:'pay',discountType:'none',discountValue:0,amountPaise:itemsDue,method:c.method||'cash',payments:c.payments},actor,now,id+'-settle');
    paidItems.tabId=own.id;paidItems.message=timers.length?'Paid. The rest plays on.':'Items paid. The table plays on.';
    return paidItems;
@@ -4681,7 +4684,7 @@ var ArenaLifecycle=(function(){
     onTable.forEach(function(o,i){var q=want[o.id]||0,w=s.OrderOwners.find(function(x){return x.id===o.id;}),mine=!!w&&w.segmentId===game.id;
      if(q===Number(o.quantity)){if(w)w.segmentId=game.id;else s.OrderOwners.push({id:o.id,segmentId:game.id,createdMs:now});return;}
      if(q>0){o.quantity=Number(o.quantity)-q;o.totalPaise=o.unitPricePaise*o.quantity;o.revision++;var taken=Object.assign({},o,{id:id+'-extra-'+i,quantity:q,totalPaise:o.unitPricePaise*q,revision:1});s.Orders.push(taken);s.OrderOwners.push({id:taken.id,segmentId:game.id,createdMs:now});}
-     if(mine)s.OrderOwners=s.OrderOwners.filter(function(x){return x.id!==o.id;});});}
+     if(mine)noGame(s,o.id);});}
    var gameItems=gameOrders(s,at2.id,[game]),forGame=(s.Advances||[]).filter(function(a){return a.tabId===at2.id&&a.status==='held'&&String(a.id).slice(-('-games-'+game.id).length)==='-games-'+game.id;});
    var owing=[game].concat(gameItems,extraTimers).reduce(function(n,g){return n+g.totalPaise;},0)-forGame.reduce(function(n,a){return n+a.amountPaise;},0),got2=c.amountPaise;
    check(owing>0,'This game is already paid.');
@@ -5015,7 +5018,7 @@ var ArenaReservations=(function(){
    if(typeof ArenaCustomers!=='undefined'&&named)ArenaCustomers.touch(s,next.customer,next.phone,now,id+'-customer');
    // A PS5 booking says how many controllers (owner, 22 October); kept in Settings as reservationControllers-<id>, so the Sheet's columns stay as they are.
    var pads=next.category==='PS5'?(c.controllers==null?1:c.controllers):0;check(!pads||(Number.isInteger(pads)&&pads>=1&&pads<=4),'Choose 1 to 4 controllers.');
-   s.Settings=s.Settings||[];var padRow=s.Settings.find(function(x){return x.id==='reservationControllers-'+next.id;});if(pads){if(padRow)padRow.value=pads;else s.Settings.push({id:'reservationControllers-'+next.id,value:pads});}else if(padRow)s.Settings.splice(s.Settings.indexOf(padRow),1);
+   s.Settings=s.Settings||[];var padRow=s.Settings.find(function(x){return x.id==='reservationControllers-'+next.id;});if(pads){if(padRow)padRow.value=pads;else s.Settings.push({id:'reservationControllers-'+next.id,value:pads});}else if(padRow)padRow.value=0;
    if(old)Object.assign(old,next);else s.Reservations.push(next);return {reservationId:next.id,token:next.token||undefined,message:old?(walking?'Waiting entry updated.':'Reservation updated.'):walking?'Waiting #'+next.token+' · '+next.customer+'.':'Reservation saved.'};
   }
   if(c.type==='LANE_EXTRA'){
@@ -5059,7 +5062,8 @@ var ArenaReservations=(function(){
    r.status=r.prevStatus;r.prevStatus='';r.closedMs='';r.closeReason='';r.revision++;
    // A booking moved earlier with the cancellation goes back to its own time, if nobody changed it since.
    var moved=(s.Settings||[]).find(function(x){return x.id==='reservationMoved-'+r.id;});
-   if(moved){var m=JSON.parse(moved.value),back=(s.Reservations||[]).find(function(x){return x.id===m.id;});if(back&&pending(back)&&back.arrivalMs===m.toMs){back.arrivalMs=m.fromMs;back.revision++;}s.Settings.splice(s.Settings.indexOf(moved),1);}
+   // Emptied, never removed: the Sheet refuses a save with one row fewer (owner, 15 December).
+   if(moved&&moved.value){var m=JSON.parse(moved.value),back=(s.Reservations||[]).find(function(x){return x.id===m.id;});if(back&&pending(back)&&back.arrivalMs===m.toMs){back.arrivalMs=m.fromMs;back.revision++;}moved.value='';}
    return {reservationId:r.id,message:'Back on the list: '+r.customer+'.'};
   }
   if(c.type==='RESERVATION_TIME'||c.type==='RESERVATION_PLAYERS'){
@@ -5097,7 +5101,7 @@ var ArenaReservations=(function(){
     var next=find(s,c.moveNext.id);
     check(next.id!==r.id&&!walkIn(next)&&pending(next)&&next.revision===c.moveNext.revision,'The next booking changed on another device. Refresh and try again.');
     check(Number.isSafeInteger(c.moveNext.arrivalMs)&&c.moveNext.arrivalMs>0,'Invalid arrival time.');
-    s.Settings=s.Settings||[];s.Settings.push({id:'reservationMoved-'+r.id,value:JSON.stringify({id:next.id,fromMs:next.arrivalMs,toMs:c.moveNext.arrivalMs})});
+    s.Settings=s.Settings||[];var movedNow=JSON.stringify({id:next.id,fromMs:next.arrivalMs,toMs:c.moveNext.arrivalMs}),movedRow=s.Settings.find(function(x){return x.id==='reservationMoved-'+r.id;});if(movedRow)movedRow.value=movedNow;else s.Settings.push({id:'reservationMoved-'+r.id,value:movedNow});
     next.arrivalMs=c.moveNext.arrivalMs;next.revision++;
    }r.status=c.status;r.revision++;return {reservationId:r.id,message:'Reservation marked '+c.status.replace('_',' ')+'.'};
   }
@@ -5244,7 +5248,7 @@ var ArenaSales=(function(){
    var total=price*q;check(Number.isSafeInteger(total)&&total<=100000000,'Charge exceeds supported amount.');
    // The same item at the same price added again to a bill joins its line (owner, 27 October: "A and B ... cant you add to
    // the same thing"): one line, its count raised. Not an item bought for one player (OrderOwners), nor a line with a reason.
-   var buyer=c.purchaser?text(c.purchaser,80):target.customer,owned=(s.OrderOwners||[]).map(function(w){return w.id;});
+   var buyer=c.purchaser?text(c.purchaser,80):target.customer,owned=(s.OrderOwners||[]).filter(function(w){return w.segmentId;}).map(function(w){return w.id;});
    // Never into a line that came over with a bill moved onto this one: a moved bill keeps its own items apart (owner, 4 November:
    // "do not do that anywhere when a system is moved, let everything be along with its own bill").
    var movedIn=[];(s.Notes||[]).forEach(function(n){if(n.kind==='MOVED_FROM'&&String(n.refsJson||'').indexOf(target.id)>=0){try{movedIn=movedIn.concat(JSON.parse(n.text).orders||[]);}catch(e){}}});
@@ -22954,7 +22958,7 @@ function watchArrivals() {
 // A release while this page is open (owner, 1 November: a counter screen open since before 29 October ran the old app, its
 // saves stuck behind one another until it was refreshed): the page reloads itself into the new one, once nothing is waiting
 // to be saved and no sheet is open, and once for each release (a page and a server released a minute apart never loop).
-const APP_BUILD = "0b3a28b2cf04";
+const APP_BUILD = "1fbc2d9d229c";
 let reloadFetching = false, reloadAskedAt = 0;
 // A system added to the branch (Branch.gs units) joins the floor once (owner, 11 November: PS5 9). Sent only to a server of this
 // page's own build, so a page published a few minutes before its server never asks for what that server cannot do yet.
