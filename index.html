@@ -16927,7 +16927,12 @@ function reconStatement(side, e, dayWords, day) {
   rows.push({ cls: 'a-sum', cells: ['Total charged', charged] });
   kind('discount', 'Discounts given', e.discounts, '−');
   kind('earlier', 'Paid before, in advance', e.earlier, '−');
-  kind('pending', 'Left pending', e.pending, '−');
+  // Pending is pending (owner, 16 December: "even if its paid today, what difference will it make for amount received yesterday?"): what
+  // was not paid by the end of these dates is Left pending, whether it has been paid on a later day or not, each bill once.
+  const leftPending = new Map();
+  for (const x of [...(e.pending || []), ...(e.later || [])]) leftPending.set(x.billId, { ...x, paise: x.paise + (leftPending.get(x.billId) || { paise: 0 }).paise });
+  const pending = [...leftPending.values()].filter(x => x.paise);
+  kind('pending', 'Left pending', pending, '−');
   // What went on an account, by kind (owner, 17 November: "mention membership for membership, academies to academies and normal credit
   // to credit only").
   const credits = { membership: [], academy: [], credit: [] };
@@ -16935,10 +16940,9 @@ function reconStatement(side, e, dayWords, day) {
   kind('credit-membership', 'Memberships on account', credits.membership, '−');
   kind('credit-academy', 'Academies on account', credits.academy, '−');
   kind('credit', 'Put on credit', credits.credit, '−');
-  kind('later', 'Paid after these dates', e.later, '−');
   // Total charged and "today's bills" read as the same thing (owner, 16 November: "total charged is there, again todays bills is there so
   // its confusing"): nothing taken off, no line in between; something taken off, the line says what ("After discount and pending").
-  const off = [['discount', e.discounts], ['advance paid before', e.earlier], ['pending', e.pending], ['memberships', credits.membership], ['academies', credits.academy], ['credit', credits.credit], ['paid later', e.later]].filter(([, list]) => list && list.length).map(([word]) => word);
+  const off = [['discount', e.discounts], ['advance paid before', e.earlier], ['pending', pending], ['memberships', credits.membership], ['academies', credits.academy], ['credit', credits.credit]].filter(([, list]) => list && list.length).map(([word]) => word);
   if (off.length) rows.push({ cls: 'a-sum', data: { reconPaid: '' }, cells: ['After ' + (off.length > 1 ? off.slice(0, -1).join(', ') + ' and ' + off[off.length - 1] : off[0]), e.paidPaise] });
   // Money for other days comes on top, said with +.
   kind('advance', 'Advance for later days', e.advances, '+');
@@ -23211,7 +23215,7 @@ function watchArrivals() {
 // A release while this page is open (owner, 1 November: a counter screen open since before 29 October ran the old app, its
 // saves stuck behind one another until it was refreshed): the page reloads itself into the new one, once nothing is waiting
 // to be saved and no sheet is open, and once for each release (a page and a server released a minute apart never loop).
-const APP_BUILD = "cbcf755ddf51";
+const APP_BUILD = "1e3aa28f3417";
 let reloadFetching = false, reloadAskedAt = 0;
 // A system added to the branch (Branch.gs units) joins the floor once (owner, 11 November: PS5 9). Sent only to a server of this
 // page's own build, so a page published a few minutes before its server never asks for what that server cannot do yet.
