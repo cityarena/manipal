@@ -3543,7 +3543,10 @@ main[data-page=turf] .turf-board { overflow-x: clip; }
 .bill-parts .bill-open { flex: none; }
 
 /* Memberships & academies (owner, 16 November): the balance opened out under its row, earlier bookings one row each. */
-.owed-open { margin-left: 6px; vertical-align: middle; }
+.owed-cell { display: flex; align-items: center; gap: 12px; }
+/* The + stands beside the amount in a box of its own (owner's picture, 16 December). */
+.owed-open { flex: none; width: 34px; height: 34px; border-color: var(--line-strong); border-radius: var(--r-sm); background: linear-gradient(180deg, #ffffff 0%, #f5f3fa 100%); color: var(--ink-2); }
+.owed-open:hover { border-color: var(--primary-line); }
 tr.owed-row > td { padding: 0 var(--gap-4, 16px) var(--gap-4, 16px); background: var(--card); }
 .owed-lines .line-main .small + .small { display: block; }
 .earlier-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
@@ -3609,6 +3612,41 @@ td.num:has(.owed-open) { white-space: nowrap; }
 .group-plus { position: absolute; right: -4px; top: -5px; width: 14px; height: 14px; border-radius: 50%; background: var(--group); color: #fff; font-size: var(--text-xs); font-weight: 700; line-height: 14px; text-align: center; }
 .turf-block .group-add { width: 24px; height: 24px; }
 .group-links .field input { width: 100%; }
+
+/* The buttons at the end of a row of Credit, Memberships & academies and Pending bills, as the owner's picture of 16 December: rounded, one
+   height, the words written plainly and not in capitals, the amount in the same plain letters. */
+:root[data-theme="manipal"] .row-tools { gap: 12px; }
+:root[data-theme="manipal"] .row-tools .btn { min-height: 44px; padding: 0 18px; gap: 10px; border: 1px solid var(--line-strong); border-radius: var(--r); background: linear-gradient(180deg, #ffffff 0%, #f3f1f7 100%); box-shadow: 0 1px 2px rgba(40, 30, 70, 0.05); color: var(--ink); font-family: var(--text); font-size: var(--text-md); font-weight: 600; text-transform: none; letter-spacing: 0; }
+:root[data-theme="manipal"] .row-tools .btn:hover { border-color: var(--primary-line); }
+:root[data-theme="manipal"] .row-tools .btn svg { width: 19px; height: 19px; }
+:root[data-theme="manipal"] .row-tools .icon-btn { width: 46px; height: 44px; border-radius: var(--r); background: linear-gradient(180deg, #ffffff 0%, #f3f1f7 100%); box-shadow: 0 1px 2px rgba(40, 30, 70, 0.05); }
+:root[data-theme="manipal"] .row-tools .icon-btn svg { width: 20px; height: 20px; }
+:root[data-theme="manipal"] .list td.owing { font-family: var(--text); font-size: var(--text-lg); }
+@media (max-width: 900px) {
+  :root[data-theme="manipal"] .row-tools { gap: 8px; }
+  :root[data-theme="manipal"] .row-tools .btn { min-height: 42px; padding: 0 12px; }
+  :root[data-theme="manipal"] .row-tools .icon-btn { width: 42px; height: 42px; }
+  .owed-cell { gap: 8px; }
+}
+/* On a phone each account and each pending bill is its name and what is owed on one line and its buttons in a row under them, never stacked in a tall column. */
+@media (max-width: 700px) {
+  .list:has(:is(tr[data-account], tr[data-pending], tr[data-pending-person])), .list:has(:is(tr[data-account], tr[data-pending], tr[data-pending-person])) thead, .list:has(:is(tr[data-account], tr[data-pending], tr[data-pending-person])) tbody { display: block; }
+  .list:has(:is(tr[data-account], tr[data-pending], tr[data-pending-person])) thead tr, .list :is(tr[data-account], tr[data-pending], tr[data-pending-person]) { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; }
+  .list:has(:is(tr[data-account], tr[data-pending], tr[data-pending-person])) thead th.r { display: none; }
+  .list:has(:is(tr[data-account], tr[data-pending], tr[data-pending-person])) thead th:nth-child(3) { padding-right: 14px; }
+  .list :is(tr[data-account], tr[data-pending], tr[data-pending-person]) > td { border-bottom: 0; }
+  .list :is(tr[data-account], tr[data-pending], tr[data-pending-person]) > td.num { padding-right: 14px; }
+  .list :is(tr[data-account], tr[data-pending], tr[data-pending-person]) > td.r { grid-column: 1 / -1; padding: 0 14px 12px; }
+  .list :is(tr[data-account], tr[data-pending], tr[data-pending-person]) .row-tools { display: flex; flex-wrap: nowrap; }
+  .list :is(tr[data-account], tr[data-pending], tr[data-pending-person]) .row-tools .btn { flex: 1 1 0; justify-content: center; }
+  .list :is(tr[data-account], tr[data-pending], tr[data-pending-person]) .row-tools .btn .hide-s { display: inline; }
+  .list tbody :is(tr[data-account], tr[data-pending], tr[data-pending-person]) { border-bottom: 1px solid var(--line); }
+  .list tbody :is(tr[data-account], tr[data-pending], tr[data-pending-person]):last-child { border-bottom: 0; }
+  .list tr.owed-row, .list tr.owed-row > td { display: block; }
+  /* Pending has three named buttons beside WhatsApp: the words alone fit. */
+  .list :is(tr[data-pending], tr[data-pending-person]) .row-tools .btn { padding: 0 8px; }
+  .list :is(tr[data-pending], tr[data-pending-person]) .row-tools .btn svg { display: none; }
+}
 </style>
 </head>
 <body>
@@ -18837,7 +18875,7 @@ function pendingList(page) {
             group.phone ? iconButton('whatsapp', 'Remind ' + group.name + ' on WhatsApp', e => { e.stopPropagation(); whatsapp(group.phone, pendingReminderText(group.name, group.owed, 'your visits', detail)); }, { data: { action: 'pending-remind' } }) : null,
             // Add Items and Move as on one bill (owner, 17 November: "why is add itmes not there for first?"): the items onto their
             // latest bill, Move taking all their bills.
-            h('button', { type: 'button', class: 'btn', data: { action: 'pending-items' }, onclick: e => { e.stopPropagation(); pendingItemsSheet(pendingLatestBill(group), group.name, group.owed); } }, icon('plus'), h('span', { class: 'hide-s', text: 'Add Items' })),
+            h('button', { type: 'button', class: 'btn', data: { action: 'pending-items' }, onclick: e => { e.stopPropagation(); pendingItemsSheet(pendingLatestBill(group), group.name, group.owed); } }, icon('plus'), h('span', { class: 'hide-s', text: 'Add items' })),
             h('button', { type: 'button', class: 'btn', data: { action: 'pending-move' }, onclick: e => { e.stopPropagation(); pendingMoveSheet(group.rows.flatMap(r => (r.booking ? r.parts.map(x => x.billId) : [r.bill.id])), group.name, group.owed); } }, icon('transfer'), h('span', { class: 'hide-s', text: 'Move' })),
             h('button', { type: 'button', class: 'btn', data: { action: 'pending-collect' }, onclick: e => { e.stopPropagation(); pendingPersonSheet(group); } }, icon('wallet'), h('span', { class: 'hide-s', text: 'Collect' })))));
       }
@@ -18850,7 +18888,7 @@ function pendingList(page) {
           h('td', { class: 'num owing', text: money(r.owed) }),
           h('td', { class: 'r' }, h('div', 'row-tools',
             iconButton('whatsapp', 'Remind ' + b.customer + ' on WhatsApp', e => { e.stopPropagation(); whatsapp(b.phone, pendingReminderText(b.customer, r.owed, turfPendingWhat(b), detail)); }, { data: { action: 'pending-remind' } }),
-            h('button', { type: 'button', class: 'btn', data: { action: 'pending-items' }, onclick: e => { e.stopPropagation(); pendingItemsSheet(r.parts[0].billId, b.customer, r.owed); } }, icon('plus'), h('span', { class: 'hide-s', text: 'Add Items' })),
+            h('button', { type: 'button', class: 'btn', data: { action: 'pending-items' }, onclick: e => { e.stopPropagation(); pendingItemsSheet(r.parts[0].billId, b.customer, r.owed); } }, icon('plus'), h('span', { class: 'hide-s', text: 'Add items' })),
             h('button', { type: 'button', class: 'btn', data: { action: 'pending-move' }, onclick: e => { e.stopPropagation(); pendingMoveSheet(r.parts.map(x => x.billId), b.customer, r.owed); } }, icon('transfer'), h('span', { class: 'hide-s', text: 'Move' })),
             h('button', { type: 'button', class: 'btn', data: { action: 'pending-collect' }, onclick: e => { e.stopPropagation(); turfPendingSheet(r); } }, icon('wallet'), h('span', { class: 'hide-s', text: 'Collect' })))));
       }
@@ -18864,7 +18902,7 @@ function pendingList(page) {
         h('td', { class: 'num owing', text: money(r.owed) }),
         h('td', { class: 'r' }, h('div', 'row-tools',
           phone ? iconButton('whatsapp', 'Remind ' + r.detail.customer + ' on WhatsApp', e => { e.stopPropagation(); whatsapp(phone, pendingReminderText(r.detail.customer, r.owed, what)); }, { data: { action: 'pending-remind' } }) : null,
-          h('button', { type: 'button', class: 'btn', data: { action: 'pending-items' }, onclick: e => { e.stopPropagation(); pendingItemsSheet(r.bill.id, r.detail.customer, r.owed); } }, icon('plus'), h('span', { class: 'hide-s', text: 'Add Items' })),
+          h('button', { type: 'button', class: 'btn', data: { action: 'pending-items' }, onclick: e => { e.stopPropagation(); pendingItemsSheet(r.bill.id, r.detail.customer, r.owed); } }, icon('plus'), h('span', { class: 'hide-s', text: 'Add items' })),
           h('button', { type: 'button', class: 'btn', data: { action: 'pending-move' }, onclick: e => { e.stopPropagation(); pendingMoveSheet([r.bill.id], r.detail.customer, r.owed); } }, icon('transfer'), h('span', { class: 'hide-s', text: 'Move' })),
           h('button', { type: 'button', class: 'btn', data: { action: 'pending-collect' }, onclick: e => { e.stopPropagation(); receiptSheet(r.bill.id); } }, icon('wallet'), h('span', { class: 'hide-s', text: 'Collect' })))));
     }),
@@ -18923,8 +18961,8 @@ const creditsPage = {
         const due = creditSummary(a.id).outstandingPaise, open = openBreakdowns.has(a.id), kind = academy(a.id) ? 'Academy' : coaching ? 'Membership' : '';
         // An academy's or a member's balance opens out with + to what it is made of (owner, 16 November: "when i click their balance,
         // it should show breakdown of cost with the date and court they booked, when i click plus sign").
-        const amount = h('td', { class: 'num' + (due > 0 ? ' owing' : '') }, h('span', { text: money(due) }),
-          coaching && due > 0 ? iconButton(open ? 'minus' : 'plus', open ? 'Hide what ' + a.name + ' owes for' : 'Show what ' + a.name + ' owes for', e => { e.stopPropagation(); if (open) openBreakdowns.delete(a.id); else openBreakdowns.add(a.id); render(); }, { class: 'icon-btn owed-open', data: { action: 'account-breakdown' } }) : null);
+        const amount = h('td', { class: 'num' + (due > 0 ? ' owing' : '') }, h('div', 'owed-cell', h('span', { text: money(due) }),
+          coaching && due > 0 ? iconButton(open ? 'minus' : 'plus', open ? 'Hide what ' + a.name + ' owes for' : 'Show what ' + a.name + ' owes for', e => { e.stopPropagation(); if (open) openBreakdowns.delete(a.id); else openBreakdowns.add(a.id); render(); }, { class: 'icon-btn owed-open', data: { action: 'account-breakdown' } }) : null));
         const row = h('tr', { class: 'click', data: { account: a.id }, onclick: () => accountSheet(a.id) },
           h('td', null, person(a.name, kind)), h('td', { class: 'hide-s muted', text: creditPhone(a.id) || '—' }), amount,
           h('td', { class: 'r' }, h('div', 'row-tools',
@@ -18933,7 +18971,7 @@ const creditsPage = {
               : iconButton('whatsapp', 'Add ' + a.name + '’s mobile, then send today’s balance on WhatsApp', e => { e.stopPropagation(); creditPhoneSheet(a, true); }, { data: { action: 'account-whatsapp-add' } }),
             // Pay beside WhatsApp (owner, 16 November: "so its simple to just click and pay how much ever they are giving").
             due > 0 ? h('button', { type: 'button', class: 'btn', 'aria-label': 'Take a payment from ' + a.name, data: { action: 'account-pay' }, onclick: e => { e.stopPropagation(); creditPaySheet(a); } }, icon('wallet'), h('span', { text: 'Pay' })) : null,
-            h('button', { type: 'button', class: 'btn', 'aria-label': 'Add snacks or beverages to ' + a.name, title: 'Add snacks or beverages', data: { action: 'account-items' }, onclick: e => { e.stopPropagation(); accountItemsSheet(a); } }, icon('sales'), h('span', { class: 'hide-s', text: 'Add Items' })),
+            h('button', { type: 'button', class: 'btn', 'aria-label': 'Add snacks or beverages to ' + a.name, title: 'Add snacks or beverages', data: { action: 'account-items' }, onclick: e => { e.stopPropagation(); accountItemsSheet(a); } }, icon('sales'), h('span', { class: 'hide-s', text: 'Add items' })),
             // Edit on every row, as on Customers (owner, 18 November).
             iconButton('pencil', 'Edit ' + a.name, e => { e.stopPropagation(); creditEditSheet(a); }, { data: { action: 'edit-account' } }))));
         return open && due > 0 ? [row, h('tr', { class: 'owed-row', data: { owed: a.id } }, h('td', { colspan: '4' }, owedBreakdown(a)))] : [row];
@@ -23215,7 +23253,7 @@ function watchArrivals() {
 // A release while this page is open (owner, 1 November: a counter screen open since before 29 October ran the old app, its
 // saves stuck behind one another until it was refreshed): the page reloads itself into the new one, once nothing is waiting
 // to be saved and no sheet is open, and once for each release (a page and a server released a minute apart never loop).
-const APP_BUILD = "1e3aa28f3417";
+const APP_BUILD = "c7ef9d0d3246";
 let reloadFetching = false, reloadAskedAt = 0;
 // A system added to the branch (Branch.gs units) joins the floor once (owner, 11 November: PS5 9). Sent only to a server of this
 // page's own build, so a page published a few minutes before its server never asks for what that server cannot do yet.
