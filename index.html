@@ -3574,7 +3574,10 @@ td.num:has(.owed-open) { white-space: nowrap; }
 .court-rent-cost { text-align: right; font-weight: 600; }
 .send-row { gap: 8px; }
 .send-row .btn { flex: 1 1 0; min-width: 0; }
-.res-booked { display: inline-flex; align-items: center; gap: 8px; }
+.res-booked { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 0 8px; }
+/* How late goes to the next line when it does not fit: the Overdue tag never covers it (owner's picture, 16 December). */
+.res-top .res-when { flex: 1 1 auto; }
+.res-top .badge { flex: none; align-self: flex-start; }
 .res-booked .res-off { font-weight: 600; }
 .res-booked .res-off.late { color: var(--warn); }
 .res-booked .res-off.early { color: var(--accent); }
@@ -17199,6 +17202,14 @@ const resMinutes = name => settingValue('res-' + name, ARENA_BRANCH.reservations
 const RES_KINDS = ARENA_BRANCH.reservationKinds.filter(k => CATEGORIES.includes(k));
 // The bowling plan: one calculation (Reservations.gs) for the lane cards and this page.
 const lanePlan = () => ArenaReservations.lanes(state, nowMs());
+// Today, with the hours after midnight that belong to the same evening (until 6 AM): what is booked for a later day is not on the
+// lanes now (owner, 16 December: "why is tomorrow's booking shown in lane 2 below free now?").
+const resToday = ms => Number(ms) < Date.parse(dayKey(nowMs()) + 'T00:00:00+05:30') + 30 * 3600000;
+// A lane as it stands today: its bookings, its open gaps and when it is free after them, a later day's left out.
+function laneToday(lane) {
+  const blocks = lane.blocks.filter(b => resToday(b.startMs));
+  return { ...lane, blocks, gaps: lane.gaps.filter(g => resToday(g.toMs)), freeMs: Math.max(lane.game ? lane.game.endMs : nowMs(), ...blocks.map(b => b.endMs)) };
+}
 function reservationStatus(r) {
   if (isWalkIn(r)) {
     const label = { waiting: ['Waiting', 'warn'], in_progress: ['Seated', 'good'], completed: ['Seated', ''], left: ['Left', ''] }[r.status] || [r.status, ''];
@@ -17343,7 +17354,7 @@ function laneChoices(r, players, games) {
       const room = to ? to - from : Infinity, fits = room >= needs, next = to ? blockAt(to) : null, before = blockBefore(from);
       options.push({ key: lane.unitId + '|' + minute(from), unitId: lane.unitId, laneName: lane.name, ms: minute(from), soon, overMin: over ? Math.floor(lane.game.overMs / 60000) : 0,
         short: fits ? null : { fits: bowlingFits(room), room, toMs: to, who: next ? whose(next.id) : '', players, needs },
-        note: next ? 'Free until ' + whose(next.id) + '\u2019s booking at ' + clock(to) : before && !soon && from > now + 60000 ? 'After ' + whose(before.id) + '\u2019s booking' : lane.game && !soon && Math.abs(from - lane.game.endMs) < 60000 ? 'When the current game ends' : '' });
+        note: next && resToday(to) ? 'Free until ' + whose(next.id) + '\u2019s booking at ' + clock(to) : before && !soon && from > now + 60000 ? 'After ' + whose(before.id) + '\u2019s booking' : lane.game && !soon && Math.abs(from - lane.game.endMs) < 60000 ? 'When the current game ends' : '' });
       return fits;
     };
     // The first free time: a gap before a booking, or after the last one; a game past its time is never free now.
@@ -17480,7 +17491,7 @@ function checkInAsk(anchor, r) {
   const plan = r.category === 'Bowling' && !isWalkIn(r) ? lanePlan() : null, place = plan && plan.bookings[r.id];
   const planned = place && unitOf(place.unitId), freeLane = planned && inUse(planned) ? floorUnits().find(u => u.category === 'Bowling' && u.id !== planned.id && !inUse(u)) : null;
   if (!freeLane) { checkInSheet(r); return; }
-  const lane = plan.lanes.find(l => l.unitId === planned.id), ends = lane ? lane.freeMs : 0;
+  const lane = plan.lanes.find(l => l.unitId === planned.id), ends = lane && lane.game ? lane.game.endMs : 0;
   popover(anchor, h('b', { class: 'popover-title', text: planned.name + ' is still in use' }),
     h('span', { class: 'muted', text: (ends > nowMs() ? 'Its game ends about ' + clock(ends) + '. ' : 'Its game is past its time. ') + freeLane.name + ' is free now.' }),
     h('div', 'popover-foot',
@@ -17547,7 +17558,7 @@ function checkInSheet(given, unitId) {
 // is free again after them.
 function laneHeader(plan) {
   const now = nowMs();
-  return h('section', { class: 'lane-head', data: { laneFree: '' } }, plan.lanes.map(lane => {
+  return h('section', { class: 'lane-head', data: { laneFree: '' } }, plan.lanes.map(laneToday).map(lane => {
     const playing = !!lane.game;
     // A game running past its estimate keeps the lane in use: Free soon, never Free now, and no gap from now (owner, 11 and 13
     // November).
@@ -17783,10 +17794,10 @@ function reservationCard(r, plan) {
   else if (place && !walk && pastBy >= show) expect = why('late', 'user', 'Not here yet · ' + inWords(pastBy) + ' past their time');
   // WhatsApp only when the lane makes them wait, never to someone who is late themselves.
   const tell = r.phone && pending && (walk ? 'Hi ' + r.customer + ', your ' + what + ' at City Arena is ready.' : laneLate >= resMinutes('tell') && !pastBy ? 'Hi ' + r.customer + ', your bowling lane will be ready at about ' + clock(place.expectedMs) + '.' : '');
-  const other = place && !walk && late >= resMinutes('tell') && plan.lanes.some(l => l.unitId !== place.unitId && l.freeMs < place.expectedMs);
+  const other = place && !walk && late >= resMinutes('tell') && plan.lanes.map(laneToday).some(l => l.unitId !== place.unitId && l.freeMs < place.expectedMs);
   // A lane free before this booking (a cancellation, an early finish), on any lane it may take: ask them to come sooner, and
-  // Move earlier when they agree.
-  const soonAt = place && !walk && r.status !== 'waiting' ? laneNowFor(r) || soonestPlace(r) : null, soon = soonAt ? soonAt.ms : 0;
+  // Move earlier when they agree. Only for a booking of today: one for another day is never asked to come now (owner, 16 December).
+  const soonAt = place && !walk && r.status !== 'waiting' && resToday(r.arrivalMs) ? laneNowFor(r) || soonestPlace(r) : null, soon = soonAt ? soonAt.ms : 0;
   const sooner = soon && Math.floor(r.arrivalMs / 60000) * 60000 - soon >= resMinutes('show') * 60000 ? soon : 0;
   // Which lane, and now or from when (owner, 11 November).
   const soonBusy = !!soonAt && inUse(unitOf(soonAt.unitId) || {}) && soonAt.ms <= nowMs() + 60000;
@@ -23257,7 +23268,7 @@ function watchArrivals() {
 // A release while this page is open (owner, 1 November: a counter screen open since before 29 October ran the old app, its
 // saves stuck behind one another until it was refreshed): the page reloads itself into the new one, once nothing is waiting
 // to be saved and no sheet is open, and once for each release (a page and a server released a minute apart never loop).
-const APP_BUILD = "0282310ee4bc";
+const APP_BUILD = "63108927aa11";
 let reloadFetching = false, reloadAskedAt = 0;
 // A system added to the branch (Branch.gs units) joins the floor once (owner, 11 November: PS5 9). Sent only to a server of this
 // page's own build, so a page published a few minutes before its server never asks for what that server cannot do yet.
