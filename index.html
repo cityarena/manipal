@@ -3544,6 +3544,8 @@ main[data-page=turf] .turf-board { overflow-x: clip; }
 
 /* Memberships & academies (owner, 16 November): the balance opened out under its row, earlier bookings one row each. */
 .owed-cell { display: flex; align-items: center; gap: 12px; }
+/* Every amount takes the same room, up to ₹9,99,999 in the wider letters of Inter too, so the + signs stand in one straight line (owner, 16 December). */
+.owed-cell > span { min-width: 80px; font-variant-numeric: tabular-nums; }
 /* The + stands beside the amount in a box of its own (owner's picture, 16 December). */
 .owed-open { flex: none; width: 34px; height: 34px; border-color: var(--line-strong); border-radius: var(--r-sm); background: linear-gradient(180deg, #ffffff 0%, #f5f3fa 100%); color: var(--ink-2); }
 .owed-open:hover { border-color: var(--primary-line); }
@@ -3627,7 +3629,8 @@ td.num:has(.owed-open) { white-space: nowrap; }
   :root[data-theme="manipal"] .row-tools { gap: 8px; }
   :root[data-theme="manipal"] .row-tools .btn { min-height: 42px; padding: 0 12px; }
   :root[data-theme="manipal"] .row-tools .icon-btn { width: 42px; height: 42px; }
-  .owed-cell { gap: 8px; }
+  .owed-cell { gap: 8px; justify-content: flex-end; }
+  .owed-cell > span { min-width: 0; }
 }
 /* On a phone each account and each pending bill is its name and what is owed on one line and its buttons in a row under them, never stacked in a tall column. */
 @media (max-width: 700px) {
@@ -23254,7 +23257,7 @@ function watchArrivals() {
 // A release while this page is open (owner, 1 November: a counter screen open since before 29 October ran the old app, its
 // saves stuck behind one another until it was refreshed): the page reloads itself into the new one, once nothing is waiting
 // to be saved and no sheet is open, and once for each release (a page and a server released a minute apart never loop).
-const APP_BUILD = "9770f58a7073";
+const APP_BUILD = "0282310ee4bc";
 let reloadFetching = false, reloadAskedAt = 0;
 // A system added to the branch (Branch.gs units) joins the floor once (owner, 11 November: PS5 9). Sent only to a server of this
 // page's own build, so a page published a few minutes before its server never asks for what that server cannot do yet.
